@@ -98,6 +98,32 @@ public final class Ui {
         }
     }
 
+    /**
+     * Parent for dialogs: the window that holds {@code c}, or Burp's main frame (BApp Store "provides a parent for GUI
+     * elements").
+     */
+    public static Component parent(MontoyaApi api, Component c) {
+        java.awt.Window w = c == null ? null : SwingUtilities.getWindowAncestor(c);
+        if (w != null && w.isShowing()) return w;
+        try {
+            return api.userInterface().swingUtils().suiteFrame();
+        } catch (Throwable t) {
+            return w;
+        }
+    }
+
+    /** Burp's main frame, for dialogs that are not opened from one of the extension's own components. */
+    public static Component frame(MontoyaApi api) {
+        return parent(api, null);
+    }
+
+    /** A label that shows text from HTTP traffic literally: Swing would otherwise render a leading {@code <html>}. */
+    public static JLabel plainLabel(String text) {
+        JLabel l = new JLabel(text);
+        l.putClientProperty("html.disable", Boolean.TRUE);
+        return l;
+    }
+
     public static void later(Runnable r) {
         SwingUtilities.invokeLater(r);
     }

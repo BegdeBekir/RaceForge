@@ -23,13 +23,13 @@ public final class Issues {
         for (HttpRequestResponse rr : evidence) if (rr != null) ev.add(rr);
         return AuditIssue.auditIssue(
                 name,
-                detailHtml,
-                remediationHtml,
+                safe(detailHtml),
+                safe(remediationHtml),
                 base.request().url(),
                 severity,
                 confidence,
-                backgroundHtml,
-                remediationHtml,
+                safe(backgroundHtml),
+                safe(remediationHtml),
                 severity,
                 ev);
     }
@@ -40,8 +40,41 @@ public final class Issues {
                                    AuditIssueConfidence confidence, HttpRequestResponse... evidence) {
         List<HttpRequestResponse> ev = new ArrayList<>();
         for (HttpRequestResponse rr : evidence) if (rr != null) ev.add(rr);
-        return AuditIssue.auditIssue(name, detailHtml, remediationHtml, baseUrl, severity, confidence,
-                backgroundHtml, remediationHtml, severity, ev);
+        return AuditIssue.auditIssue(name, safe(detailHtml), safe(remediationHtml), baseUrl, severity, confidence,
+                safe(backgroundHtml), safe(remediationHtml), severity, ev);
+    }
+
+    private static final java.util.regex.Pattern ALLOWED_TAG = java.util.regex.Pattern.compile(
+            "</?(?:b|i|em|strong|br|p|ul|ol|li|code|pre|table|thead|tbody|tr|td|th|h3|h4)[ \t]*/?>", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /**
+     * Defence in depth for issue text: values taken from HTTP traffic are escaped where they are inserted, and anything
+     * that still looks like markup but is not one of the plain formatting tags used by these extensions is escaped here,
+     * so a hostile target can never place active content (images, links, scripts, styles) in Burp's issue view.
+     */
+    public static String safe(String html) {
+        if (html == null || html.indexOf('<') < 0 && html.indexOf('>') < 0) return html;
+        StringBuilder out = new StringBuilder(html.length() + 16);
+        java.util.regex.Matcher m = ALLOWED_TAG.matcher(html);
+        int i = 0;
+        while (i < html.length()) {
+            char c = html.charAt(i);
+            if (c == '<') {
+                m.region(i, html.length());
+                if (m.lookingAt()) {
+                    out.append(m.group());
+                    i = m.end();
+                    continue;
+                }
+                out.append("&lt;");
+            } else if (c == '>') {
+                out.append("&gt;");
+            } else {
+                out.append(c);
+            }
+            i++;
+        }
+        return out.toString();
     }
 
     /** Keep one issue per (name, url, detail); new detail text = separate issue. */

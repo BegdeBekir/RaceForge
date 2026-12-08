@@ -101,6 +101,7 @@ public class ResultsTable extends JPanel {
         DefaultTableCellRenderer renderer = new DefaultTableCellRenderer() {
             @Override
             public Component getTableCellRendererComponent(JTable t, Object v, boolean sel, boolean focus, int row, int col) {
+                putClientProperty("html.disable", Boolean.TRUE); // before setText: cell text comes from HTTP traffic
                 Component c = super.getTableCellRendererComponent(t, v, sel, focus, row, col);
                 if (!sel) {
                     Row r = model.rows.get(t.convertRowIndexToModel(row));
@@ -158,7 +159,27 @@ public class ResultsTable extends JPanel {
 
     /** Thread-safe: may be called from worker threads. */
     public void add(Object[] values, Color color, LinkedHashMap<String, HttpRequestResponse> messages) {
-        addRow(new Row(values, color, messages == null ? new LinkedHashMap<>() : messages), true);
+        addRow(new Row(values, color, onDisk(messages)), true);
+    }
+
+    /**
+     * Evidence is kept in Burp temporary files rather than in memory, so long sessions on large projects do not exhaust
+     * the heap (BApp Store "copes with large projects").
+     */
+    private static LinkedHashMap<String, HttpRequestResponse> onDisk(LinkedHashMap<String, HttpRequestResponse> messages) {
+        LinkedHashMap<String, HttpRequestResponse> out = new LinkedHashMap<>();
+        if (messages == null) return out;
+        for (Map.Entry<String, HttpRequestResponse> e : messages.entrySet()) {
+            HttpRequestResponse rr = e.getValue();
+            if (rr == null) continue;
+            try {
+                rr = rr.copyToTempFile();
+            } catch (Throwable ignored) {
+                // keep the in-memory copy
+            }
+            out.put(e.getKey(), rr);
+        }
+        return out;
     }
 
     private void addRow(Row row, boolean persist) {
@@ -184,6 +205,14 @@ public class ResultsTable extends JPanel {
             storeKey = "results." + key;
             restore(root);
             store = root;
+            api.extension().registerUnloadingHandler(() -> {
+                if (saveTimer != null) saveTimer.stop();
+                try {
+                    saveNow();
+                } catch (Throwable t) {
+                    api.logging().logToError("Could not save results: " + t, t);
+                }
+            });
         } catch (Throwable t) {
             store = null; // e.g. a temporary project without extension data
         }
@@ -303,11 +332,11 @@ public class ResultsTable extends JPanel {
     private void chooseReport() {
         JFileChooser fc = new JFileChooser();
         fc.setSelectedFile(new File(reportTitle().replaceAll("[^A-Za-z0-9._-]", "_") + "-report.html"));
-        if (fc.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        if (fc.showSaveDialog(Ui.parent(api, this)) != JFileChooser.APPROVE_OPTION) return;
         try {
             exportReport(fc.getSelectedFile());
         } catch (Exception ex) {
-            JOptionPane.showMessageDialog(this, "Export failed: " + ex.getMessage());
+            JOptionPane.showMessageDialog(Ui.parent(api, this), "Export failed: " + ex.getMessage());
         }
     }
 
@@ -550,7 +579,7 @@ public class ResultsTable extends JPanel {
     private void exportCsv() {
         JFileChooser fc = new JFileChooser();
         fc.setSelectedFile(new File("results.csv"));
-        if (fc.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        if (fc.showSaveDialog(Ui.parent(api, this)) != JFileChooser.APPROVE_OPTION) return;
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < model.cols.length; i++) sb.append(i > 0 ? "," : "").append(csv(model.cols[i]));
         sb.append('\n');
@@ -561,7 +590,7 @@ public class ResultsTable extends JPanel {
         try {
             Files.writeString(fc.getSelectedFile().toPath(), sb.toString(), StandardCharsets.UTF_8);
         } catch (Exception ex) {
-            JOptionPane.showMessageDialog(this, "Export failed: " + ex.getMessage());
+            JOptionPane.showMessageDialog(Ui.parent(api, this), "Export failed: " + ex.getMessage());
         }
     }
 

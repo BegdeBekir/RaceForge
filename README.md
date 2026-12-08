@@ -34,6 +34,14 @@ the double withdrawal, the bypassed rate-limit) jumps out immediately.
 - **Several endpoints in one race** (new in 1.3): queue different requests (e.g. *apply coupon* + *checkout*) and they are released together. Each response is only compared with copies of its own request, so different endpoints no longer look like a race; the summary is shown per request.
 - **Reports** (new in 1.3): *Export report…* writes an HTML or Markdown report of a race with the evidence of every deviating response.
 
+## Compared with similar extensions
+
+Turbo Intruder and Burp's own "send group in parallel" send requests at the same time; neither tells you whether a race happened. RaceForge does the analysis:
+
+- **Response clustering** and anomaly detection, per request when several endpoints race together.
+- **Follow-up control request** that detects single-use actions that succeeded several times even when every response looks identical.
+- **Repeat rounds** until a difference appears, `%i%` / `%rand%` placeholders and reports.
+
 ## How it works
 
 All copies are prepared first, then released together. Responses are clustered by a *signature* (status + hash of the body
@@ -84,6 +92,14 @@ Every issue includes a full description, remediation advice and highlighted requ
 | Scanner checks & issues in the Dashboard / Target tab | ✅ | — |
 
 Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
+
+## Security and performance
+
+- **Burp networking only**: every request goes through Burp (upstream proxies, session handling rules and scope apply).
+- **No work on Burp's UI or HTTP threads**: network activity runs in background workers that stop when the extension is unloaded.
+- **Large projects**: evidence is kept in Burp temporary files, site-map walks are limited to the target scope.
+- **Hostile targets**: values from HTTP traffic are never rendered as HTML in the extension's UI, issues or reports.
+- **Offline**: no online service is needed; everything ships in the JAR.
 
 ## Building from source
 
@@ -141,7 +157,7 @@ build.sh / build.ps1                         one-command build without Maven
 | [HeaderHavoc](https://github.com/BegdeBekir/HeaderHavoc) | CORS misconfiguration & Host header injection scanner |
 | [CachePoison-Probe](https://github.com/BegdeBekir/CachePoison-Probe) | Web cache poisoning & web cache deception |
 | **RaceForge** (this one) | Race condition / TOCTOU tester (single-packet attack) |
-| [GraphQL-Raider](https://github.com/BegdeBekir/GraphQL-Raider) | GraphQL security testing & schema explorer |
+| [GraphQL-Auditor](https://github.com/BegdeBekir/GraphQL-Auditor) | GraphQL security testing & schema explorer |
 | [SecretSweep](https://github.com/BegdeBekir/SecretSweep) | Secrets, API keys & endpoint discovery in responses |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
 | [UploadBreaker](https://github.com/BegdeBekir/UploadBreaker) | File upload restriction bypass & RCE confirmation |
