@@ -1,4 +1,4 @@
-package com.begdebekir.burp.test;
+package io.github.begdebekir.burp.test;
 
 /** Tiny assertion harness so tests run with plain `java` (no JUnit download needed). */
 public final class T {

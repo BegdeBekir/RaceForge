@@ -1,6 +1,7 @@
 lib/
 build/
 out/
+target/
 *.class
 .idea/
 *.iml

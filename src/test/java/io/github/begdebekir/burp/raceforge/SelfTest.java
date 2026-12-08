@@ -1,6 +1,6 @@
-package com.begdebekir.burp.raceforge;
+package io.github.begdebekir.burp.raceforge;
 
-import com.begdebekir.burp.test.T;
+import io.github.begdebekir.burp.test.T;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -27,6 +27,16 @@ public class SelfTest {
         T.eq("expand %i%", "POST /redeem?n=7 HTTP/1.1", RaceStats.expand("POST /redeem?n=%i% HTTP/1.1", 7));
         String r = RaceStats.expand("key=%rand%&k2=%rand%", 1);
         T.check("expand %rand% twice gives different values", !r.substring(4, 12).equals(r.substring(16, 24)));
+        List<RaceStats.Result> allOk = new java.util.ArrayList<>();
+        for (int i = 1; i <= 5; i++) allOk.add(new RaceStats.Result(i, 200, 11, 100, "{\"ok\":true}"));
+        String fv = RaceStats.followUpVerdict(allOk, new RaceStats.Result(6, 409, 30, 100, "{\"error\":\"used\"}"));
+        T.check("all-success race + rejected follow-up = race condition", fv != null && fv.contains("race condition") && fv.startsWith("5 "));
+        T.check("follow-up same as race = no verdict", RaceStats.followUpVerdict(allOk, new RaceStats.Result(6, 200, 11, 100, "{\"ok\":true}")) == null);
+        T.check("missing follow-up = no verdict", RaceStats.followUpVerdict(allOk, null) == null);
+        List<RaceStats.Result> allBad = new java.util.ArrayList<>();
+        for (int i = 1; i <= 5; i++) allBad.add(new RaceStats.Result(i, 409, 30, 100, "{\"error\":\"used\"}"));
+        String fb = RaceStats.followUpVerdict(allBad, new RaceStats.Result(6, 200, 11, 100, "{\"ok\":true}"));
+        T.check("rejected race + accepted follow-up is not a race claim", fb == null || !fb.contains("race condition"));
         T.done();
     }
 }

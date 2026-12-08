@@ -1,4 +1,4 @@
-package com.begdebekir.burp.common;
+package io.github.begdebekir.burp.common;
 
 import java.util.HashMap;
 import java.util.Map;

@@ -27,6 +27,8 @@ the double withdrawal, the bypassed rate-limit) jumps out immediately.
 - Placeholders: `%i%` (copy number) and `%rand%` (random string) — e.g. unique idempotency keys.
 - **Response clustering** by status + normalised body hash (numbers ignored) — the summary shows groups like `200 × 1, 409 × 19`.
 - **Anomaly detection**: more than one success, mixed status codes, timing spread.
+- **Follow-up control request** (on by default): one more copy is sent *after* the race. If every parallel copy succeeded but the follow-up is
+  rejected (`200 × 20` then `409`), the action was performed 20 times — RaceForge reports **Race condition likely!** even though all race responses look identical.
 - Timings per request; results table with Send to Repeater.
 
 ## How it works
@@ -60,6 +62,7 @@ with digits normalised) and the clusters are compared: a race usually shows as *
 |---|---|
 | Copies of each request | 2–500 |
 | Mode | Burp parallel (AUTO / HTTP_2 / HTTP_1) or thread barrier |
+| Send a follow-up control request after the race | Sends one sequential copy after the race to prove the action was limited (default on) |
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
@@ -94,16 +97,30 @@ cd RaceForge
 .\build.ps1         # Windows PowerShell
 ```
 
+### Maven / IntelliJ IDEA
+
+The repository is a standard Maven project (`pom.xml`), so it opens directly in **IntelliJ IDEA**, Eclipse or VS Code:
+*File → Open →* select the cloned folder. The Montoya API is a `provided` dependency — compiled against, never bundled.
+
+```bash
+mvn package         # compiles, runs the self-tests, writes target/RaceForge.jar
+mvn package -DskipTests
+```
+
+The Java package is `io.github.begdebekir.burp.raceforge` (reverse-DNS of the author's GitHub Pages domain), so it never clashes with
+other extensions loaded in the same Burp instance.
+
 The detection logic lives in plain Java classes that are covered by `src/test/java/.../SelfTest.java`; the same tests run in
 [GitHub Actions](https://github.com/BegdeBekir/RaceForge/actions) on every push.
 
 ### Project layout
 
 ```
-src/main/java/com/begdebekir/burp/raceforge/    extension + detection logic
-src/main/java/com/begdebekir/burp/common/   shared helpers (results table, issues, HTTP, similarity, JSON)
+src/main/java/io/github/begdebekir/burp/raceforge/    extension + detection logic
+src/main/java/io/github/begdebekir/burp/common/   shared helpers (results table, issues, HTTP, similarity, JSON)
 src/test/java/                               dependency-free self-tests
-build.sh / build.ps1                         one-command build
+pom.xml                                      Maven build (IDE import, `mvn package`)
+build.sh / build.ps1                         one-command build without Maven
 ```
 
 ## Part of the Burp extension arsenal

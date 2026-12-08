@@ -1,4 +1,4 @@
-package com.begdebekir.burp.common;
+package io.github.begdebekir.burp.common;
 
 import burp.api.montoya.core.Marker;
 import burp.api.montoya.http.message.HttpRequestResponse;
@@ -32,6 +32,16 @@ public final class Issues {
                 remediationHtml,
                 severity,
                 ev);
+    }
+
+    /** Issue without an HTTP base message (e.g. a DNS-only finding); evidence may be empty. */
+    public static AuditIssue issue(String name, String detailHtml, String remediationHtml, String backgroundHtml,
+                                   String baseUrl, AuditIssueSeverity severity,
+                                   AuditIssueConfidence confidence, HttpRequestResponse... evidence) {
+        List<HttpRequestResponse> ev = new ArrayList<>();
+        for (HttpRequestResponse rr : evidence) if (rr != null) ev.add(rr);
+        return AuditIssue.auditIssue(name, detailHtml, remediationHtml, baseUrl, severity, confidence,
+                backgroundHtml, remediationHtml, severity, ev);
     }
 
     /** Keep one issue per (name, url, detail); new detail text = separate issue. */

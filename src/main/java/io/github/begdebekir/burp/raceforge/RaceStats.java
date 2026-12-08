@@ -1,6 +1,6 @@
-package com.begdebekir.burp.raceforge;
+package io.github.begdebekir.burp.raceforge;
 
-import com.begdebekir.burp.common.Text;
+import io.github.begdebekir.burp.common.Text;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -64,6 +64,27 @@ public final class RaceStats {
             max = Math.max(max, r.millis());
         }
         return min == Long.MAX_VALUE ? 0 : max - min;
+    }
+
+    /**
+     * Compares the race with a follow-up request sent afterwards, one at a time. For single-use actions (coupons,
+     * transfers, votes) every parallel copy may succeed while the follow-up is rejected: the responses are then all
+     * identical, but the action was performed several times. Returns a human-readable verdict, or null if the
+     * follow-up looks like the race responses.
+     */
+    public static String followUpVerdict(List<Result> race, Result followUp) {
+        if (followUp == null || followUp.status() < 0 || race.isEmpty()) return null;
+        String major = majority(race);
+        if (major == null || major.equals("ERROR")) return null;
+        String fs = signature(followUp);
+        if (fs.equals(major)) return null;
+        int n = group(race).get(major).size();
+        boolean raceOk = major.startsWith("2") || major.startsWith("3");
+        boolean followRejected = followUp.status() >= 400 || !fs.substring(0, 1).equals(major.substring(0, 1));
+        if (n > 1 && raceOk && followRejected)
+            return n + " parallel copies were accepted (" + major + ") but a later request was rejected (" + fs
+                    + "): the action was probably performed " + n + " times — race condition.";
+        return "The follow-up request differs from the race responses (" + fs + " vs " + major + "): compare them.";
     }
 
     /** Replaces %i% (1-based index) and %rand% placeholders in a raw request. */

@@ -1,4 +1,4 @@
-package com.begdebekir.burp.raceforge;
+package io.github.begdebekir.burp.raceforge;
 
 import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
@@ -9,11 +9,11 @@ import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
 import burp.api.montoya.ui.editor.HttpRequestEditor;
-import com.begdebekir.burp.common.Net;
-import com.begdebekir.burp.common.ResultsTable;
-import com.begdebekir.burp.common.Text;
-import com.begdebekir.burp.common.Ui;
-import com.begdebekir.burp.common.Workers;
+import io.github.begdebekir.burp.common.Net;
+import io.github.begdebekir.burp.common.ResultsTable;
+import io.github.begdebekir.burp.common.Text;
+import io.github.begdebekir.burp.common.Ui;
+import io.github.begdebekir.burp.common.Workers;
 
 import javax.swing.*;
 import java.awt.*;
@@ -41,6 +41,7 @@ public class RaceForgeExtension implements BurpExtension {
     private JComboBox<String> mode;
     private JButton go;
     private JLabel summary;
+    private JCheckBox followUp;
     private ResultsTable table;
 
     @Override
@@ -62,6 +63,9 @@ public class RaceForgeExtension implements BurpExtension {
         mode = new JComboBox<>(MODES);
         mode.setSelectedIndex(1);
         go = Ui.button("Race!", e -> race());
+        followUp = new JCheckBox("Send a follow-up control request after the race", Ui.prefBool(api, "rf.followup", true));
+        followUp.setToolTipText("Detects single-use actions that succeeded several times even when all race responses look the same.");
+        followUp.addActionListener(e -> Ui.savePrefBool(api, "rf.followup", followUp.isSelected()));
         summary = new JLabel("Send a request here from any Burp tool (right-click → Send to RaceForge).");
         JButton remove = Ui.button("Remove selected request", e -> {
             int i = requests.getSelectedIndex();
@@ -76,7 +80,7 @@ public class RaceForgeExtension implements BurpExtension {
         table.setColumnWidths(50, 300, 60, 80, 80, 260);
 
         JPanel controls = Ui.stack(
-                Ui.row(new JLabel("Copies of each request:"), count, new JLabel("Mode:"), mode, go, remove),
+                Ui.row(new JLabel("Copies of each request:"), count, new JLabel("Mode:"), mode, followUp, go, remove),
                 Ui.row(new JLabel("<html>Placeholders: <b>%i%</b> = copy number, <b>%rand%</b> = random string (e.g. unique idempotency keys).</html>")),
                 Ui.row(summary));
         JPanel top = new JPanel(new BorderLayout());
@@ -112,6 +116,7 @@ public class RaceForgeExtension implements BurpExtension {
         }
         int copies = (Integer) count.getValue();
         int m = mode.getSelectedIndex();
+        String firstRaw = editors.get(0).getRequest().toString();
         List<HttpRequest> batch = new ArrayList<>();
         List<String> labels = new ArrayList<>();
         for (int r = 0; r < editors.size(); r++) {
@@ -143,9 +148,25 @@ public class RaceForgeExtension implements BurpExtension {
                     table.add(new Object[]{r.index(), labels.get(i), r.status(), r.length(), r.millis(), sig},
                             sig.equals(major) ? null : ResultsTable.RED, "Request " + r.index(), out.get(i));
                 }
+                // Follow-up control: one more copy of the first request, sent after the race on its own.
+                String followNote = null;
+                if (followUp.isSelected()) {
+                    HttpRequest fx = HttpRequest.httpRequest(services.get(0), RaceStats.expand(firstRaw, copies + 1));
+                    if (fx.hasHeader("Content-Length")) fx = fx.withBody(fx.body());
+                    HttpRequestResponse frr = Net.send(api, fx);
+                    long fms = frr == null ? -1 : frr.timingData().map(t -> t.timeBetweenRequestSentAndEndOfResponse().toMillis()).orElse(-1L);
+                    RaceStats.Result fr = new RaceStats.Result(results.size() + 1, Net.status(frr), Net.length(frr), fms, Net.body(frr));
+                    List<RaceStats.Result> firstOnly = results.subList(0, Math.min(copies, results.size()));
+                    followNote = RaceStats.followUpVerdict(firstOnly, fr);
+                    table.add(new Object[]{fr.index(), "follow-up (sent after the race)", fr.status(), fr.length(), fr.millis(), RaceStats.signature(fr)},
+                            followNote != null && followNote.contains("race condition") ? ResultsTable.ORANGE : null, "Follow-up", frr);
+                }
                 boolean anomaly = RaceStats.anomalous(results);
-                String text = (anomaly ? "<font color='red'><b>Different responses — possible race window!</b></font> " : "All responses identical. ")
-                        + Text.html(RaceStats.summary(results)) + " &nbsp; | spread " + RaceStats.spread(results) + " ms";
+                boolean raceByFollowUp = followNote != null && followNote.contains("race condition");
+                String verdict = anomaly ? "<font color='red'><b>Different responses — possible race window!</b></font> "
+                        : raceByFollowUp ? "<font color='red'><b>Race condition likely!</b></font> " : "All responses identical. ";
+                String text = verdict + Text.html(RaceStats.summary(results)) + " &nbsp; | spread " + RaceStats.spread(results) + " ms"
+                        + (followNote == null ? "" : "<br>" + Text.html(followNote));
                 Ui.later(() -> summary.setText("<html>" + text + "</html>"));
             } finally {
                 Ui.later(() -> go.setEnabled(true));
