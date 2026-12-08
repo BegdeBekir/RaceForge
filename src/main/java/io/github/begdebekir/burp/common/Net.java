@@ -15,13 +15,71 @@ public final class Net {
 
     private Net() {}
 
-    /** Sends the request; returns null on network failure or missing response. */
+    /** Max retries on 429 / 503 rate limiting (0 disables). */
+    public static volatile int rateLimitRetries = 3;
+    /** Upper bound for one back-off wait, in milliseconds (Retry-After is capped to this). */
+    public static volatile long maxBackoffMillis = 10_000;
+
+    /**
+     * Sends the request; returns null on network failure or missing response.
+     * Rate limiting (429, or 503 with Retry-After) is retried with back-off so long scans do not fill up with
+     * throttled responses; one transient network failure is retried once.
+     */
     public static HttpRequestResponse send(Http http, HttpRequest req) {
+        HttpRequestResponse last = null;
+        boolean netRetried = false;
+        for (int attempt = 0; ; attempt++) {
+            HttpRequestResponse rr;
+            try {
+                rr = http.sendRequest(req);
+            } catch (Exception e) {
+                rr = null;
+            }
+            if (!ok(rr)) {
+                if (netRetried || Thread.currentThread().isInterrupted()) return last;
+                netRetried = true;
+                if (!sleep(300)) return last;
+                continue;
+            }
+            last = rr;
+            long wait = backoff(rr.response().statusCode(), rr.response().headerValue("Retry-After"), attempt);
+            if (wait < 0 || attempt >= rateLimitRetries) return rr;
+            if (!sleep(wait)) return rr;
+        }
+    }
+
+    /** Sends exactly once: no rate-limit or network retries (for timing-sensitive tools such as race testing). */
+    public static HttpRequestResponse sendOnce(Http http, HttpRequest req) {
         try {
             HttpRequestResponse rr = http.sendRequest(req);
             return ok(rr) ? rr : null;
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    /** Milliseconds to wait before retrying, or -1 when the response is not rate limiting. */
+    public static long backoff(int status, String retryAfter, int attempt) {
+        boolean limited = status == 429 || (status == 503 && retryAfter != null && !retryAfter.isBlank());
+        if (!limited) return -1;
+        long ms = 1000L << Math.min(attempt, 4);
+        if (retryAfter != null) {
+            try {
+                ms = Long.parseLong(retryAfter.trim()) * 1000L;
+            } catch (NumberFormatException ignored) {
+                // HTTP-date form: keep exponential back-off
+            }
+        }
+        return Math.max(100, Math.min(ms, maxBackoffMillis));
+    }
+
+    private static boolean sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 

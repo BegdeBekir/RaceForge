@@ -30,6 +30,8 @@ the double withdrawal, the bypassed rate-limit) jumps out immediately.
 - **Follow-up control request** (on by default): one more copy is sent *after* the race. If every parallel copy succeeded but the follow-up is
   rejected (`200 × 20` then `409`), the action was performed 20 times — RaceForge reports **Race condition likely!** even though all race responses look identical.
 - Timings per request; results table with Send to Repeater.
+- **Repeat rounds** (new in 1.2): races are probabilistic — set *Rounds* (1–50) and RaceForge repeats the race until responses differ, labelling every row with its round.
+- **Rate-limit aware**: 429 / 503 + `Retry-After` responses are retried with capped back-off, so throttling does not look like a race result.
 
 ## How it works
 

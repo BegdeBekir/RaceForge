@@ -37,7 +37,7 @@ public class RaceForgeExtension implements BurpExtension {
     private final JTabbedPane requests = new JTabbedPane();
     private final List<HttpRequestEditor> editors = new ArrayList<>();
     private final List<HttpService> services = new ArrayList<>();
-    private JSpinner count;
+    private JSpinner count, rounds;
     private JComboBox<String> mode;
     private JButton go;
     private JLabel summary;
@@ -60,6 +60,8 @@ public class RaceForgeExtension implements BurpExtension {
 
     private JComponent buildUi() {
         count = new JSpinner(new SpinnerNumberModel(20, 2, 500, 1));
+        rounds = new JSpinner(new SpinnerNumberModel(1, 1, 50, 1));
+        rounds.setToolTipText("Races are probabilistic: repeat the race until a difference appears (stops at the first hit).");
         mode = new JComboBox<>(MODES);
         mode.setSelectedIndex(1);
         go = Ui.button("Race!", e -> race());
@@ -80,7 +82,7 @@ public class RaceForgeExtension implements BurpExtension {
         table.setColumnWidths(50, 300, 60, 80, 80, 260);
 
         JPanel controls = Ui.stack(
-                Ui.row(new JLabel("Copies of each request:"), count, new JLabel("Mode:"), mode, followUp, go, remove),
+                Ui.row(new JLabel("Copies of each request:"), count, new JLabel("Rounds:"), rounds, new JLabel("Mode:"), mode, followUp, go, remove),
                 Ui.row(new JLabel("<html>Placeholders: <b>%i%</b> = copy number, <b>%rand%</b> = random string (e.g. unique idempotency keys).</html>")),
                 Ui.row(summary));
         JPanel top = new JPanel(new BorderLayout());
@@ -115,59 +117,69 @@ public class RaceForgeExtension implements BurpExtension {
             return;
         }
         int copies = (Integer) count.getValue();
+        int maxRounds = (Integer) rounds.getValue();
         int m = mode.getSelectedIndex();
-        String firstRaw = editors.get(0).getRequest().toString();
-        List<HttpRequest> batch = new ArrayList<>();
-        List<String> labels = new ArrayList<>();
-        for (int r = 0; r < editors.size(); r++) {
-            HttpRequest base = editors.get(r).getRequest();
-            String raw = base.toString();
-            for (int i = 1; i <= copies; i++) {
-                HttpRequest x = HttpRequest.httpRequest(services.get(r), RaceStats.expand(raw, i));
-                if (x.hasHeader("Content-Length")) x = x.withBody(x.body());
-                batch.add(x);
-                labels.add("req " + (r + 1) + " #" + i);
-            }
-        }
+        List<String> raws = new ArrayList<>();
+        for (HttpRequestEditor ed : editors) raws.add(ed.getRequest().toString());
+        List<HttpService> svcs = new ArrayList<>(services);
+        boolean doFollow = followUp.isSelected();
         go.setEnabled(false);
-        summary.setText("Racing " + batch.size() + " requests…");
         table.clear();
         Workers.run(api, pool, () -> {
             try {
-                List<HttpRequestResponse> out = m == 3 ? barrier(batch) : parallel(batch, m);
-                List<RaceStats.Result> results = new ArrayList<>();
-                for (int i = 0; i < out.size(); i++) {
-                    HttpRequestResponse rr = out.get(i);
-                    long ms = rr == null ? -1 : rr.timingData().map(t -> t.timeBetweenRequestSentAndEndOfResponse().toMillis()).orElse(-1L);
-                    results.add(new RaceStats.Result(i + 1, Net.status(rr), Net.length(rr), ms, Net.body(rr)));
+                int idx = 0;
+                for (int round = 1; round <= maxRounds; round++) {
+                    int rnd = round;
+                    String prefix = maxRounds > 1 ? "round " + round + " · " : "";
+                    List<HttpRequest> batch = new ArrayList<>();
+                    List<String> labels = new ArrayList<>();
+                    for (int r = 0; r < raws.size(); r++) {
+                        for (int i = 1; i <= copies; i++) {
+                            HttpRequest x = HttpRequest.httpRequest(svcs.get(r), RaceStats.expand(raws.get(r), (round - 1) * (copies + 1) + i));
+                            if (x.hasHeader("Content-Length")) x = x.withBody(x.body());
+                            batch.add(x);
+                            labels.add(prefix + "req " + (r + 1) + " #" + i);
+                        }
+                    }
+                    Ui.later(() -> summary.setText("Racing " + batch.size() + " requests" + (maxRounds > 1 ? " (round " + rnd + " of " + maxRounds + ")" : "") + "…"));
+                    List<HttpRequestResponse> out = m == 3 ? barrier(batch) : parallel(batch, m);
+                    List<RaceStats.Result> results = new ArrayList<>();
+                    for (int i = 0; i < out.size(); i++) {
+                        HttpRequestResponse rr = out.get(i);
+                        long ms = rr == null ? -1 : rr.timingData().map(t -> t.timeBetweenRequestSentAndEndOfResponse().toMillis()).orElse(-1L);
+                        results.add(new RaceStats.Result(i + 1, Net.status(rr), Net.length(rr), ms, Net.body(rr)));
+                    }
+                    String major = RaceStats.majority(results);
+                    for (int i = 0; i < results.size(); i++) {
+                        RaceStats.Result r = results.get(i);
+                        String sig = RaceStats.signature(r);
+                        table.add(new Object[]{++idx, labels.get(i), r.status(), r.length(), r.millis(), sig},
+                                sig.equals(major) ? null : ResultsTable.RED, "Request " + idx, out.get(i));
+                    }
+                    // Follow-up control: one more copy of the first request, sent after the race on its own (never retried).
+                    String followNote = null;
+                    if (doFollow) {
+                        HttpRequest fx = HttpRequest.httpRequest(svcs.get(0), RaceStats.expand(raws.get(0), round * (copies + 1)));
+                        if (fx.hasHeader("Content-Length")) fx = fx.withBody(fx.body());
+                        HttpRequestResponse frr = Net.sendOnce(api.http(), fx);
+                        long fms = frr == null ? -1 : frr.timingData().map(t -> t.timeBetweenRequestSentAndEndOfResponse().toMillis()).orElse(-1L);
+                        RaceStats.Result fr = new RaceStats.Result(results.size() + 1, Net.status(frr), Net.length(frr), fms, Net.body(frr));
+                        List<RaceStats.Result> firstOnly = results.subList(0, Math.min(copies, results.size()));
+                        followNote = RaceStats.followUpVerdict(firstOnly, fr);
+                        table.add(new Object[]{++idx, prefix + "follow-up (sent after the race)", fr.status(), fr.length(), fr.millis(), RaceStats.signature(fr)},
+                                followNote != null && followNote.contains("race condition") ? ResultsTable.ORANGE : null, "Follow-up", frr);
+                    }
+                    boolean anomaly = RaceStats.anomalous(results);
+                    boolean raceByFollowUp = followNote != null && followNote.contains("race condition");
+                    boolean hit = anomaly || raceByFollowUp;
+                    String where = maxRounds > 1 ? (hit ? " (in round " + round + " of " + maxRounds + ")" : " (" + round + " round(s))") : "";
+                    String verdict = anomaly ? "<font color='red'><b>Different responses — possible race window!" + where + "</b></font> "
+                            : raceByFollowUp ? "<font color='red'><b>Race condition likely!" + where + "</b></font> " : "All responses identical" + where + ". ";
+                    String text = verdict + Text.html(RaceStats.summary(results)) + " &nbsp; | spread " + RaceStats.spread(results) + " ms"
+                            + (followNote == null ? "" : "<br>" + Text.html(followNote));
+                    Ui.later(() -> summary.setText("<html>" + text + "</html>"));
+                    if (hit || Thread.currentThread().isInterrupted()) break;
                 }
-                String major = RaceStats.majority(results);
-                for (int i = 0; i < results.size(); i++) {
-                    RaceStats.Result r = results.get(i);
-                    String sig = RaceStats.signature(r);
-                    table.add(new Object[]{r.index(), labels.get(i), r.status(), r.length(), r.millis(), sig},
-                            sig.equals(major) ? null : ResultsTable.RED, "Request " + r.index(), out.get(i));
-                }
-                // Follow-up control: one more copy of the first request, sent after the race on its own.
-                String followNote = null;
-                if (followUp.isSelected()) {
-                    HttpRequest fx = HttpRequest.httpRequest(services.get(0), RaceStats.expand(firstRaw, copies + 1));
-                    if (fx.hasHeader("Content-Length")) fx = fx.withBody(fx.body());
-                    HttpRequestResponse frr = Net.send(api, fx);
-                    long fms = frr == null ? -1 : frr.timingData().map(t -> t.timeBetweenRequestSentAndEndOfResponse().toMillis()).orElse(-1L);
-                    RaceStats.Result fr = new RaceStats.Result(results.size() + 1, Net.status(frr), Net.length(frr), fms, Net.body(frr));
-                    List<RaceStats.Result> firstOnly = results.subList(0, Math.min(copies, results.size()));
-                    followNote = RaceStats.followUpVerdict(firstOnly, fr);
-                    table.add(new Object[]{fr.index(), "follow-up (sent after the race)", fr.status(), fr.length(), fr.millis(), RaceStats.signature(fr)},
-                            followNote != null && followNote.contains("race condition") ? ResultsTable.ORANGE : null, "Follow-up", frr);
-                }
-                boolean anomaly = RaceStats.anomalous(results);
-                boolean raceByFollowUp = followNote != null && followNote.contains("race condition");
-                String verdict = anomaly ? "<font color='red'><b>Different responses — possible race window!</b></font> "
-                        : raceByFollowUp ? "<font color='red'><b>Race condition likely!</b></font> " : "All responses identical. ";
-                String text = verdict + Text.html(RaceStats.summary(results)) + " &nbsp; | spread " + RaceStats.spread(results) + " ms"
-                        + (followNote == null ? "" : "<br>" + Text.html(followNote));
-                Ui.later(() -> summary.setText("<html>" + text + "</html>"));
             } finally {
                 Ui.later(() -> go.setEnabled(true));
             }
@@ -201,7 +213,7 @@ public class RaceForgeExtension implements BurpExtension {
             ex.submit(() -> {
                 try {
                     gate.await(10, TimeUnit.SECONDS);
-                    out[k] = Net.send(api, batch.get(k));
+                    out[k] = Net.sendOnce(api.http(), batch.get(k));
                 } catch (Exception e) {
                     out[k] = null;
                 } finally {
