@@ -33,6 +33,8 @@ the double withdrawal, the bypassed rate-limit) jumps out immediately.
 - **Repeat rounds** (new in 1.2): races are probabilistic — set *Rounds* (1–50) and RaceForge repeats the race until responses differ, labelling every row with its round.
 - **Several endpoints in one race** (new in 1.3): queue different requests (e.g. *apply coupon* + *checkout*) and they are released together. Each response is only compared with copies of its own request, so different endpoints no longer look like a race; the summary is shown per request.
 - **Reports** (new in 1.3): *Export report…* writes an HTML or Markdown report of a race with the evidence of every deviating response.
+- **Setup request** (new in 1.4): tick *Tab 1 is a setup request* and the first tab (e.g. *reset coupon*, *restore balance*, *log in*) is sent alone before every round, so each round starts from the same state.
+- **Reproducibility** (new in 1.4): *Measure reproducibility* runs every round instead of stopping at the first anomaly and reports **race won in X of N rounds (P %)** — the number a triager asks for. Race results are saved in the Burp project file.
 
 ## Compared with similar extensions
 
@@ -40,7 +42,7 @@ Turbo Intruder and Burp's own "send group in parallel" send requests at the same
 
 - **Response clustering** and anomaly detection, per request when several endpoints race together.
 - **Follow-up control request** that detects single-use actions that succeeded several times even when every response looks identical.
-- **Repeat rounds** until a difference appears, `%i%` / `%rand%` placeholders and reports.
+- **Repeat rounds**, a **setup request** before every round and a **reproducibility rate** (race won in X of N rounds), `%i%` / `%rand%` placeholders and reports.
 
 ## How it works
 
@@ -74,6 +76,9 @@ with digits normalised) and the clusters are compared: a race usually shows as *
 | Copies of each request | 2–500 |
 | Mode | Burp parallel (AUTO / HTTP_2 / HTTP_1) or thread barrier |
 | Send a follow-up control request after the race | Sends one sequential copy after the race to prove the action was limited (default on) |
+| Rounds | Repeat the race up to 50 times |
+| Tab 1 is a setup request | Send the first tab alone before every round |
+| Measure reproducibility | Run all rounds and report the success rate |
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
@@ -81,15 +86,11 @@ Settings are stored with Burp's extension preferences and survive restarts.
 
 RaceForge is an interactive tool; results are shown in its tab (no scanner issues).
 
-Every issue includes a full description, remediation advice and highlighted request/response evidence.
-
 ## Burp Professional vs Community
 
 | Capability | Professional | Community |
 |---|:---:|:---:|
-| RaceForge tab, context menu, results table | ✅ | ✅ |
-| Automatic (Proxy-driven) analysis | ✅ | ✅ |
-| Scanner checks & issues in the Dashboard / Target tab | ✅ | — |
+| RaceForge tab and context-menu actions | ✅ | ✅ |
 
 Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
 

@@ -122,4 +122,10 @@ public final class RaceStats {
         while (out.contains("%rand%")) out = out.replaceFirst("%rand%", Text.rand(8));
         return out;
     }
+
+    /** "race won in 3 of 5 rounds (60%)" */
+    public static String reproducibility(int won, int ran) {
+        if (ran <= 0) return "no rounds";
+        return "race won in " + won + " of " + ran + " rounds (" + Math.round(100.0 * won / ran) + "%)";
+    }
 }

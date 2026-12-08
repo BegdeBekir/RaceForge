@@ -42,6 +42,8 @@ public class RaceForgeExtension implements BurpExtension {
     private JButton go;
     private JLabel summary;
     private JCheckBox followUp;
+    private JCheckBox setup;
+    private JCheckBox measure;
     private ResultsTable table;
 
     @Override
@@ -68,6 +70,12 @@ public class RaceForgeExtension implements BurpExtension {
         followUp = new JCheckBox("Send a follow-up control request after the race", Ui.prefBool(api, "rf.followup", true));
         followUp.setToolTipText("Detects single-use actions that succeeded several times even when all race responses look the same.");
         followUp.addActionListener(e -> Ui.savePrefBool(api, "rf.followup", followUp.isSelected()));
+        setup = new JCheckBox("Tab 1 is a setup request (sent alone before every round)", Ui.prefBool(api, "rf.setup", false));
+        setup.setToolTipText("E.g. a request that resets the coupon, restores the balance or logs in again, so every round starts from the same state.");
+        setup.addActionListener(e -> Ui.savePrefBool(api, "rf.setup", setup.isSelected()));
+        measure = new JCheckBox("Measure reproducibility (run all rounds)", Ui.prefBool(api, "rf.measure", false));
+        measure.setToolTipText("Do not stop at the first hit: run every round and report in how many of them the race was won.");
+        measure.addActionListener(e -> Ui.savePrefBool(api, "rf.measure", measure.isSelected()));
         summary = new JLabel("Send a request here from any Burp tool (right-click → Send to RaceForge).");
         JButton remove = Ui.button("Remove selected request", e -> {
             int i = requests.getSelectedIndex();
@@ -79,10 +87,12 @@ public class RaceForgeExtension implements BurpExtension {
         });
         table = new ResultsTable(api, new String[]{"#", "Request", "Status", "Length", "Time (ms)", "Response group"},
                 new Class<?>[]{Integer.class, String.class, Integer.class, Integer.class, Long.class, String.class});
+        table.persistIn("table");
         table.setColumnWidths(50, 300, 60, 80, 80, 260);
 
         JPanel controls = Ui.stack(
                 Ui.row(new JLabel("Copies of each request:"), count, new JLabel("Rounds:"), rounds, new JLabel("Mode:"), mode, followUp, go, remove),
+                Ui.row(setup, measure),
                 Ui.row(new JLabel("<html>Placeholders: <b>%i%</b> = copy number, <b>%rand%</b> = random string (e.g. unique idempotency keys).</html>")),
                 Ui.row(summary));
         JPanel top = new JPanel(new BorderLayout());
@@ -122,15 +132,35 @@ public class RaceForgeExtension implements BurpExtension {
         List<String> raws = new ArrayList<>();
         for (HttpRequestEditor ed : editors) raws.add(ed.getRequest().toString());
         List<HttpService> svcs = new ArrayList<>(services);
+        String setupRaw = null;
+        HttpService setupSvc = null;
+        if (setup.isSelected()) {
+            if (raws.size() < 2) {
+                summary.setText("Setup request needs a second tab with the request to race.");
+                return;
+            }
+            setupRaw = raws.remove(0);
+            setupSvc = svcs.remove(0);
+        }
+        String sRaw = setupRaw;
+        HttpService sSvc = setupSvc;
+        boolean keepGoing = measure.isSelected();
         boolean doFollow = followUp.isSelected();
         go.setEnabled(false);
         table.clear();
         Workers.run(api, pool, () -> {
             try {
-                int idx = 0;
+                int idx = 0, won = 0, ran = 0;
+                String last = "";
                 for (int round = 1; round <= maxRounds; round++) {
                     int rnd = round;
                     String prefix = maxRounds > 1 ? "round " + round + " · " : "";
+                    if (sRaw != null) {
+                        HttpRequest sx = HttpRequest.httpRequest(sSvc, RaceStats.expand(sRaw, round));
+                        if (sx.hasHeader("Content-Length")) sx = sx.withBody(sx.body());
+                        HttpRequestResponse srr = Net.sendOnce(api.http(), sx);
+                        table.add(new Object[]{++idx, prefix + "setup request", Net.status(srr), Net.length(srr), -1L, "setup"}, null, "Setup", srr);
+                    }
                     List<HttpRequest> batch = new ArrayList<>();
                     List<String> labels = new ArrayList<>();
                     for (int r = 0; r < raws.size(); r++) {
@@ -181,7 +211,17 @@ public class RaceForgeExtension implements BurpExtension {
                     String text = verdict + Text.html(RaceStats.summary(results, copies)) + " &nbsp; | spread " + RaceStats.spread(results) + " ms"
                             + (followNote == null ? "" : "<br>" + Text.html(followNote));
                     Ui.later(() -> summary.setText("<html>" + text + "</html>"));
-                    if (hit || Thread.currentThread().isInterrupted()) break;
+                    ran++;
+                    if (hit) won++;
+                    last = text;
+                    if ((hit && !keepGoing) || Thread.currentThread().isInterrupted()) break;
+                }
+                if (keepGoing && ran > 1) {
+                    String rate = RaceStats.reproducibility(won, ran);
+                    table.add(new Object[]{++idx, "reproducibility over " + ran + " rounds", null, null, null, rate}, won > 0 ? ResultsTable.ORANGE : null,
+                            new java.util.LinkedHashMap<>());
+                    String fin = "<b>" + Text.html(rate) + "</b><br>" + last;
+                    Ui.later(() -> summary.setText("<html>" + fin + "</html>"));
                 }
             } finally {
                 Ui.later(() -> go.setEnabled(true));
