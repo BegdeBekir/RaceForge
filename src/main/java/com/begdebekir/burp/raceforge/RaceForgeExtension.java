@@ -1,0 +1,213 @@
+package com.begdebekir.burp.raceforge;
+
+import burp.api.montoya.BurpExtension;
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.http.HttpMode;
+import burp.api.montoya.http.HttpService;
+import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
+import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
+import burp.api.montoya.ui.editor.HttpRequestEditor;
+import com.begdebekir.burp.common.Net;
+import com.begdebekir.burp.common.ResultsTable;
+import com.begdebekir.burp.common.Text;
+import com.begdebekir.burp.common.Ui;
+import com.begdebekir.burp.common.Workers;
+
+import javax.swing.*;
+import java.awt.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+/** RaceForge — fire one or more requests concurrently and spot race-condition windows. */
+public class RaceForgeExtension implements BurpExtension {
+    static final String NAME = "RaceForge";
+    static final String[] MODES = {"Burp parallel (auto HTTP version)", "Burp parallel (force HTTP/2 – single packet)",
+            "Burp parallel (force HTTP/1.1)", "Thread barrier (N threads released together)"};
+
+    private MontoyaApi api;
+    private ExecutorService pool;
+    private final JTabbedPane requests = new JTabbedPane();
+    private final List<HttpRequestEditor> editors = new ArrayList<>();
+    private final List<HttpService> services = new ArrayList<>();
+    private JSpinner count;
+    private JComboBox<String> mode;
+    private JButton go;
+    private JLabel summary;
+    private ResultsTable table;
+
+    @Override
+    public void initialize(MontoyaApi api) {
+        this.api = api;
+        api.extension().setName(NAME);
+        pool = Workers.pool(api, "raceforge", 1);
+        api.userInterface().registerContextMenuItemsProvider(new Menu());
+        SwingUtilities.invokeLater(() -> {
+            JComponent ui = buildUi();
+            Ui.themed(api, ui);
+            api.userInterface().registerSuiteTab(NAME, ui);
+        });
+        api.logging().logToOutput(NAME + " loaded — right-click a request → Send to RaceForge.");
+    }
+
+    private JComponent buildUi() {
+        count = new JSpinner(new SpinnerNumberModel(20, 2, 500, 1));
+        mode = new JComboBox<>(MODES);
+        mode.setSelectedIndex(1);
+        go = Ui.button("Race!", e -> race());
+        summary = new JLabel("Send a request here from any Burp tool (right-click → Send to RaceForge).");
+        JButton remove = Ui.button("Remove selected request", e -> {
+            int i = requests.getSelectedIndex();
+            if (i >= 0) {
+                requests.removeTabAt(i);
+                editors.remove(i);
+                services.remove(i);
+            }
+        });
+        table = new ResultsTable(api, new String[]{"#", "Request", "Status", "Length", "Time (ms)", "Response group"},
+                new Class<?>[]{Integer.class, String.class, Integer.class, Integer.class, Long.class, String.class});
+        table.setColumnWidths(50, 300, 60, 80, 80, 260);
+
+        JPanel controls = Ui.stack(
+                Ui.row(new JLabel("Copies of each request:"), count, new JLabel("Mode:"), mode, go, remove),
+                Ui.row(new JLabel("<html>Placeholders: <b>%i%</b> = copy number, <b>%rand%</b> = random string (e.g. unique idempotency keys).</html>")),
+                Ui.row(summary));
+        JPanel top = new JPanel(new BorderLayout());
+        top.add(Ui.header("RaceForge — race condition tester",
+                "Limit-overrun, double-spend, TOCTOU: queue one or several requests, release them at the same moment and compare the responses. "
+                        + "More than one response group usually means the race window was hit."), BorderLayout.NORTH);
+        top.add(controls, BorderLayout.SOUTH);
+        requests.setPreferredSize(new Dimension(400, 260));
+        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, requests, table);
+        split.setResizeWeight(0.35);
+        JPanel root = new JPanel(new BorderLayout());
+        root.add(top, BorderLayout.NORTH);
+        root.add(split, BorderLayout.CENTER);
+        return root;
+    }
+
+    void add(HttpRequestResponse rr) {
+        Ui.later(() -> {
+            HttpRequestEditor ed = api.userInterface().createHttpRequestEditor();
+            ed.setRequest(rr.request());
+            editors.add(ed);
+            services.add(rr.request().httpService());
+            requests.addTab((editors.size()) + ": " + rr.request().method() + " " + Text.truncate(rr.request().pathWithoutQuery(), 30), ed.uiComponent());
+            requests.setSelectedIndex(requests.getTabCount() - 1);
+            summary.setText(editors.size() + " request(s) queued. Press Race!");
+        });
+    }
+
+    private void race() {
+        if (editors.isEmpty()) {
+            summary.setText("No request queued: right-click a request → Send to RaceForge.");
+            return;
+        }
+        int copies = (Integer) count.getValue();
+        int m = mode.getSelectedIndex();
+        List<HttpRequest> batch = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        for (int r = 0; r < editors.size(); r++) {
+            HttpRequest base = editors.get(r).getRequest();
+            String raw = base.toString();
+            for (int i = 1; i <= copies; i++) {
+                HttpRequest x = HttpRequest.httpRequest(services.get(r), RaceStats.expand(raw, i));
+                if (x.hasHeader("Content-Length")) x = x.withBody(x.body());
+                batch.add(x);
+                labels.add("req " + (r + 1) + " #" + i);
+            }
+        }
+        go.setEnabled(false);
+        summary.setText("Racing " + batch.size() + " requests…");
+        table.clear();
+        Workers.run(api, pool, () -> {
+            try {
+                List<HttpRequestResponse> out = m == 3 ? barrier(batch) : parallel(batch, m);
+                List<RaceStats.Result> results = new ArrayList<>();
+                for (int i = 0; i < out.size(); i++) {
+                    HttpRequestResponse rr = out.get(i);
+                    long ms = rr == null ? -1 : rr.timingData().map(t -> t.timeBetweenRequestSentAndEndOfResponse().toMillis()).orElse(-1L);
+                    results.add(new RaceStats.Result(i + 1, Net.status(rr), Net.length(rr), ms, Net.body(rr)));
+                }
+                String major = RaceStats.majority(results);
+                for (int i = 0; i < results.size(); i++) {
+                    RaceStats.Result r = results.get(i);
+                    String sig = RaceStats.signature(r);
+                    table.add(new Object[]{r.index(), labels.get(i), r.status(), r.length(), r.millis(), sig},
+                            sig.equals(major) ? null : ResultsTable.RED, "Request " + r.index(), out.get(i));
+                }
+                boolean anomaly = RaceStats.anomalous(results);
+                String text = (anomaly ? "<font color='red'><b>Different responses — possible race window!</b></font> " : "All responses identical. ")
+                        + Text.html(RaceStats.summary(results)) + " &nbsp; | spread " + RaceStats.spread(results) + " ms";
+                Ui.later(() -> summary.setText("<html>" + text + "</html>"));
+            } finally {
+                Ui.later(() -> go.setEnabled(true));
+            }
+        });
+    }
+
+    private List<HttpRequestResponse> parallel(List<HttpRequest> batch, int m) {
+        HttpMode hm = m == 1 ? HttpMode.HTTP_2 : m == 2 ? HttpMode.HTTP_1 : HttpMode.AUTO;
+        try {
+            List<HttpRequestResponse> out = api.http().sendRequests(batch, hm);
+            return out == null ? Collections.nCopies(batch.size(), null) : out;
+        } catch (Exception e) {
+            api.logging().logToError("RaceForge parallel send failed (" + e + "); falling back to thread barrier.");
+            return barrier(batch);
+        }
+    }
+
+    /** Opens N threads, waits until all are ready, then releases them at once. */
+    private List<HttpRequestResponse> barrier(List<HttpRequest> batch) {
+        int size = batch.size();
+        HttpRequestResponse[] out = new HttpRequestResponse[size];
+        ExecutorService ex = Executors.newFixedThreadPool(size, r -> {
+            Thread t = new Thread(r, "raceforge-barrier");
+            t.setDaemon(true);
+            return t;
+        });
+        CyclicBarrier gate = new CyclicBarrier(size);
+        CountDownLatch done = new CountDownLatch(size);
+        for (int i = 0; i < size; i++) {
+            int k = i;
+            ex.submit(() -> {
+                try {
+                    gate.await(10, TimeUnit.SECONDS);
+                    out[k] = Net.send(api, batch.get(k));
+                } catch (Exception e) {
+                    out[k] = null;
+                } finally {
+                    done.countDown();
+                }
+            });
+        }
+        try {
+            done.await(120, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        ex.shutdownNow();
+        List<HttpRequestResponse> l = new ArrayList<>();
+        Collections.addAll(l, out);
+        return l;
+    }
+
+    private final class Menu implements ContextMenuItemsProvider {
+        @Override
+        public List<Component> provideMenuItems(ContextMenuEvent event) {
+            List<HttpRequestResponse> sel = new ArrayList<>(event.selectedRequestResponses());
+            event.messageEditorRequestResponse().ifPresent(m -> sel.add(m.requestResponse()));
+            if (sel.isEmpty()) return List.of();
+            JMenuItem item = new JMenuItem("Send to RaceForge (" + sel.size() + ")");
+            item.addActionListener(e -> sel.forEach(RaceForgeExtension.this::add));
+            return List.of(item);
+        }
+    }
+}

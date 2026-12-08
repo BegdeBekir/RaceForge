@@ -1,0 +1,133 @@
+package com.begdebekir.burp.common;
+
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.http.Http;
+import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
+
+import java.util.Set;
+
+/** Safe request sending and request-shaping helpers. */
+public final class Net {
+    private static final Set<String> STATIC_EXT = Set.of(
+            "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "bmp", "css", "woff", "woff2", "ttf", "eot", "otf",
+            "mp4", "mp3", "webm", "avi", "mov", "pdf", "zip", "gz", "map");
+
+    private Net() {}
+
+    /** Sends the request; returns null on network failure or missing response. */
+    public static HttpRequestResponse send(Http http, HttpRequest req) {
+        try {
+            HttpRequestResponse rr = http.sendRequest(req);
+            return ok(rr) ? rr : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static HttpRequestResponse send(MontoyaApi api, HttpRequest req) {
+        return send(api.http(), req);
+    }
+
+    public static boolean ok(HttpRequestResponse rr) {
+        return rr != null && rr.response() != null;
+    }
+
+    public static int status(HttpRequestResponse rr) {
+        return ok(rr) ? rr.response().statusCode() : -1;
+    }
+
+    public static String body(HttpRequestResponse rr) {
+        return ok(rr) ? rr.response().bodyToString() : "";
+    }
+
+    public static int length(HttpRequestResponse rr) {
+        return ok(rr) ? rr.response().body().length() : -1;
+    }
+
+    /** Replace a header if present (case-insensitive), otherwise add it. */
+    public static HttpRequest setHeader(HttpRequest req, String name, String value) {
+        return req.hasHeader(name) ? req.withUpdatedHeader(name, value) : req.withAddedHeader(name, value);
+    }
+
+    /** Remove every header with that name (Burp removes one per call). */
+    public static HttpRequest removeHeaderAll(HttpRequest req, String name) {
+        HttpRequest r = req;
+        int guard = 0;
+        while (r.hasHeader(name) && guard++ < 20) r = r.withRemovedHeader(name);
+        return r;
+    }
+
+    /** Append a query parameter to the raw path without touching existing ones. */
+    public static HttpRequest addQuery(HttpRequest req, String name, String value) {
+        String path = req.path();
+        String sep = path.contains("?") ? "&" : "?";
+        return req.withPath(path + sep + name + "=" + value);
+    }
+
+    /**
+     * Replace bytes [start, end) of the raw request, fixing Content-Length when the
+     * change is in the body. Works on bytes, so non-ASCII content is preserved.
+     */
+    public static HttpRequest splice(HttpRequest req, int start, int end, String replacement) {
+        byte[] raw = req.toByteArray().getBytes();
+        byte[] rep = replacement.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] out = new byte[raw.length - (end - start) + rep.length];
+        System.arraycopy(raw, 0, out, 0, start);
+        System.arraycopy(rep, 0, out, start, rep.length);
+        System.arraycopy(raw, end, out, start + rep.length, raw.length - end);
+        HttpRequest r = HttpRequest.httpRequest(req.httpService(), burp.api.montoya.core.ByteArray.byteArray(out));
+        if (start >= req.bodyOffset() || r.hasHeader("Content-Length")) r = r.withBody(r.body());
+        return r;
+    }
+
+    /** Encode a raw payload so it survives the parameter's syntax (URL, JSON, XML…). */
+    public static String encodeFor(burp.api.montoya.http.message.params.HttpParameterType type, String v) {
+        return switch (type) {
+            case URL, BODY, COOKIE -> java.net.URLEncoder.encode(v, java.nio.charset.StandardCharsets.UTF_8).replace("+", "%20");
+            case JSON -> MiniJson.quote(v).substring(1, MiniJson.quote(v).length() - 1);
+            case XML, XML_ATTRIBUTE -> v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+            default -> v;
+        };
+    }
+
+    /** Replace one parsed parameter's value with a raw payload (encoded for its type). */
+    public static HttpRequest withParamValue(HttpRequest req, burp.api.montoya.http.message.params.ParsedHttpParameter p, String payload) {
+        var r = p.valueOffsets();
+        String enc = encodeFor(p.type(), payload);
+        if (p.type() == burp.api.montoya.http.message.params.HttpParameterType.JSON) {
+            byte[] raw = req.toByteArray().getBytes();
+            boolean quoted = r.startIndexInclusive() > 0 && raw[r.startIndexInclusive() - 1] == '"';
+            if (!quoted) enc = "\"" + enc + "\"";
+        }
+        return splice(req, r.startIndexInclusive(), r.endIndexExclusive(), enc);
+    }
+
+    /** Parameters worth injecting into (URL, body, JSON, XML, multipart, cookies optional). */
+    public static java.util.List<burp.api.montoya.http.message.params.ParsedHttpParameter> injectable(HttpRequest req, boolean cookies) {
+        java.util.List<burp.api.montoya.http.message.params.ParsedHttpParameter> out = new java.util.ArrayList<>();
+        for (var p : req.parameters()) {
+            switch (p.type()) {
+                case COOKIE -> { if (cookies) out.add(p); }
+                default -> out.add(p);
+            }
+        }
+        return out;
+    }
+
+    public static boolean isStatic(HttpRequest req) {
+        String ext = req.fileExtension();
+        return ext != null && STATIC_EXT.contains(ext.toLowerCase());
+    }
+
+    public static String hostOf(HttpRequest req) {
+        return req.httpService().host().toLowerCase();
+    }
+
+    /** scheme://host[:port] for the request's service. */
+    public static String origin(HttpRequest req) {
+        var svc = req.httpService();
+        boolean def = (svc.secure() && svc.port() == 443) || (!svc.secure() && svc.port() == 80);
+        return (svc.secure() ? "https://" : "http://") + svc.host() + (def ? "" : ":" + svc.port());
+    }
+}
