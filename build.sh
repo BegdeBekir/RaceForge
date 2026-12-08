@@ -16,7 +16,7 @@ SEP=":"; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) SEP=";" ;; esac
 mkdir -p lib build
 if [ ! -f "$API_JAR" ]; then
   echo "[*] Downloading Montoya API $API_VERSION"
-  curl -fsSL -o "$API_JAR" "$API_URL"
+  curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o "$API_JAR" "$API_URL"
 fi
 
 rm -rf build/classes build/test-classes
