@@ -43,6 +43,15 @@ public class ResultsTable extends JPanel {
     private final Map<String, HttpResponseEditor> respEditors = new LinkedHashMap<>();
     private final JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
 
+    /** At most this many (most recent) rows are kept in the Burp project file. */
+    public static final int MAX_PERSISTED_ROWS = 1000;
+    private static final String SEP = String.valueOf((char) 31);
+    private static final String LSEP = String.valueOf((char) 30);
+    private volatile burp.api.montoya.persistence.PersistedObject store;
+    private String storeKey;
+    private javax.swing.Timer saveTimer;
+    private String reportTitle;
+
     public static final class Row {
         final Object[] values;
         final Color color;
@@ -118,9 +127,13 @@ public class ResultsTable extends JPanel {
         clear.addActionListener(e -> clear());
         JButton export = new JButton("Export CSV");
         export.addActionListener(e -> exportCsv());
+        JButton report = new JButton("Export report…");
+        report.setToolTipText("Write an HTML (or Markdown, if the file name ends in .md) report with every finding and its request/response evidence.");
+        report.addActionListener(e -> chooseReport());
         toolbar.add(count);
         toolbar.add(clear);
         toolbar.add(export);
+        toolbar.add(report);
 
         JPanel top = new JPanel(new BorderLayout());
         top.add(toolbar, BorderLayout.NORTH);
@@ -145,13 +158,274 @@ public class ResultsTable extends JPanel {
 
     /** Thread-safe: may be called from worker threads. */
     public void add(Object[] values, Color color, LinkedHashMap<String, HttpRequestResponse> messages) {
-        Row row = new Row(values, color, messages == null ? new LinkedHashMap<>() : messages);
+        addRow(new Row(values, color, messages == null ? new LinkedHashMap<>() : messages), true);
+    }
+
+    private void addRow(Row row, boolean persist) {
         SwingUtilities.invokeLater(() -> {
             model.rows.add(row);
             int i = model.rows.size() - 1;
             model.fireTableRowsInserted(i, i);
             count.setText(model.rows.size() + " rows");
+            if (persist) dirty();
         });
+    }
+
+    // ---------------------------------------------------------------- project persistence
+
+    /**
+     * Keeps this table's rows (and their request/response evidence) in the Burp project file under {@code key}, and
+     * restores the rows saved there before. Results therefore survive a Burp restart or an extension reload.
+     */
+    public void persistIn(String key) {
+        try {
+            burp.api.montoya.persistence.PersistedObject root = api.persistence().extensionData();
+            if (root == null) return;
+            storeKey = "results." + key;
+            restore(root);
+            store = root;
+        } catch (Throwable t) {
+            store = null; // e.g. a temporary project without extension data
+        }
+    }
+
+    private void dirty() {
+        if (store == null) return;
+        if (saveTimer == null) {
+            saveTimer = new javax.swing.Timer(1500, e -> saveNow());
+            saveTimer.setRepeats(false);
+        }
+        saveTimer.restart();
+    }
+
+    /** Writes the rows to the project file now (normally done automatically 1.5 s after the last change). */
+    public void saveNow() {
+        burp.api.montoya.persistence.PersistedObject root = store;
+        if (root == null) return;
+        try {
+            List<Row> all = rows();
+            List<Row> keep = all.size() > MAX_PERSISTED_ROWS ? all.subList(all.size() - MAX_PERSISTED_ROWS, all.size()) : all;
+            burp.api.montoya.persistence.PersistedList<String> enc = burp.api.montoya.persistence.PersistedList.persistedStringList();
+            burp.api.montoya.persistence.PersistedList<HttpRequestResponse> msgs = burp.api.montoya.persistence.PersistedList.persistedHttpRequestResponseList();
+            for (Row r : keep) {
+                List<String> labels = new ArrayList<>();
+                for (Map.Entry<String, HttpRequestResponse> e : r.messages.entrySet()) {
+                    if (e.getValue() == null || e.getValue().request() == null) continue;
+                    labels.add(clean(e.getKey()));
+                    msgs.add(e.getValue());
+                }
+                enc.add(encode(r, labels));
+            }
+            burp.api.montoya.persistence.PersistedObject o = burp.api.montoya.persistence.PersistedObject.persistedObject();
+            o.setInteger("columns", model.cols.length);
+            o.setStringList("rows", enc);
+            o.setHttpRequestResponseList("messages", msgs);
+            root.setChildObject(storeKey, o);
+        } catch (Throwable t) {
+            try { api.logging().logToError("Could not save results to the project: " + t); } catch (Throwable ignored) { }
+        }
+    }
+
+    private void restore(burp.api.montoya.persistence.PersistedObject root) {
+        burp.api.montoya.persistence.PersistedObject o = root.getChildObject(storeKey);
+        if (o == null) return;
+        Integer cols = o.getInteger("columns");
+        List<String> enc = o.getStringList("rows");
+        List<HttpRequestResponse> msgs = o.getHttpRequestResponseList("messages");
+        if (cols == null || cols != model.cols.length || enc == null) return;
+        int mi = 0;
+        for (String s : enc) {
+            String[] p = s.split(SEP, -1);
+            if (p.length != cols + 2) return; // unknown format: stop rather than misalign the evidence
+            LinkedHashMap<String, HttpRequestResponse> m = new LinkedHashMap<>();
+            if (!p[cols + 1].isEmpty()) {
+                for (String label : p[cols + 1].split(LSEP, -1)) {
+                    if (msgs == null || mi >= msgs.size()) return;
+                    m.put(label, msgs.get(mi++));
+                }
+            }
+            Object[] values = new Object[cols];
+            for (int i = 0; i < cols; i++) values[i] = decodeValue(p[i]);
+            Color c = null;
+            if (p[cols].length() > 1) {
+                try { c = new Color((int) Long.parseLong(p[cols].substring(1)), true); } catch (NumberFormatException ignored) { }
+            }
+            addRow(new Row(values, c, m), false);
+        }
+    }
+
+    private static String clean(String s) {
+        return s == null ? "" : s.replace(SEP, " ").replace(LSEP, " ");
+    }
+
+    static String encode(Row r, List<String> labels) {
+        StringBuilder sb = new StringBuilder();
+        for (Object v : r.values) {
+            if (v == null) sb.append('n');
+            else if (v instanceof Integer) sb.append('i').append(v);
+            else if (v instanceof Long) sb.append('l').append(v);
+            else sb.append('s').append(clean(String.valueOf(v)));
+            sb.append(SEP);
+        }
+        sb.append('c').append(r.color == null ? "" : String.valueOf(r.color.getRGB())).append(SEP);
+        sb.append(String.join(LSEP, labels));
+        return sb.toString();
+    }
+
+    static Object decodeValue(String s) {
+        if (s.isEmpty() || s.charAt(0) == 'n') return null;
+        String v = s.substring(1);
+        try {
+            if (s.charAt(0) == 'i') return Integer.parseInt(v);
+            if (s.charAt(0) == 'l') return Long.parseLong(v);
+        } catch (NumberFormatException ignored) {
+            return v;
+        }
+        return v;
+    }
+
+    // ---------------------------------------------------------------- reports
+
+    /** Title used in exported reports; defaults to the extension's JAR name. */
+    public void setReportTitle(String title) {
+        this.reportTitle = title;
+    }
+
+    String reportTitle() {
+        if (reportTitle != null) return reportTitle;
+        try {
+            String f = api.extension().filename();
+            if (f != null && !f.isBlank()) return new File(f).getName().replaceAll("(?i)\\.jar$", "");
+        } catch (Throwable ignored) { }
+        return "Burp extension";
+    }
+
+    private void chooseReport() {
+        JFileChooser fc = new JFileChooser();
+        fc.setSelectedFile(new File(reportTitle().replaceAll("[^A-Za-z0-9._-]", "_") + "-report.html"));
+        if (fc.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        try {
+            exportReport(fc.getSelectedFile());
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "Export failed: " + ex.getMessage());
+        }
+    }
+
+    /** Writes a report: Markdown when the file name ends in .md, HTML otherwise. */
+    public void exportReport(File f) throws java.io.IOException {
+        boolean md = f.getName().toLowerCase().endsWith(".md");
+        String title = reportTitle();
+        Files.writeString(f.toPath(), md ? Report.markdown(title, model.cols, rows()) : Report.html(title, model.cols, rows()), StandardCharsets.UTF_8);
+    }
+
+    /** Renders table rows as a stand-alone HTML or Markdown report with request/response evidence for highlighted rows. */
+    public static final class Report {
+        static final int MAX_EVIDENCE_ROWS = 200;
+        static final int MAX_MESSAGE_CHARS = 4000;
+
+        private Report() { }
+
+        static String level(Color c) {
+            if (c == null) return "Info";
+            if (c.equals(RED)) return "High";
+            if (c.equals(ORANGE)) return "Medium";
+            if (c.equals(YELLOW)) return "Low";
+            if (c.equals(GREEN)) return "Pass";
+            return "Note";
+        }
+
+        static boolean evidence(Row r) {
+            String l = level(r.color);
+            return (l.equals("High") || l.equals("Medium") || l.equals("Low")) && !r.messages.isEmpty();
+        }
+
+        static String text(HttpRequestResponse rr, boolean request) {
+            try {
+                String s = request ? (rr.request() == null ? "" : rr.request().toString()) : (rr.response() == null ? "(no response)" : rr.response().toString());
+                return s.length() > MAX_MESSAGE_CHARS ? s.substring(0, MAX_MESSAGE_CHARS) + "\n… (" + (s.length() - MAX_MESSAGE_CHARS) + " more characters)" : s;
+            } catch (Exception e) {
+                return "(unavailable)";
+            }
+        }
+
+        static Map<String, Integer> counts(List<Row> rows) {
+            Map<String, Integer> m = new LinkedHashMap<>();
+            for (String l : new String[]{"High", "Medium", "Low", "Pass", "Info", "Note"}) m.put(l, 0);
+            for (Row r : rows) m.merge(level(r.color), 1, Integer::sum);
+            m.values().removeIf(v -> v == 0);
+            return m;
+        }
+
+        static String esc(Object o) {
+            return String.valueOf(o == null ? "" : o).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+        }
+
+        public static String html(String title, String[] cols, List<Row> rows) {
+            String when = java.time.ZonedDateTime.now().format(java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME);
+            StringBuilder sb = new StringBuilder("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>").append(esc(title)).append(" report</title><style>")
+                    .append("body{font:14px/1.45 system-ui,Segoe UI,Arial,sans-serif;margin:24px;color:#1d1d1f}h1{margin:0 0 4px}small{color:#666}")
+                    .append("table{border-collapse:collapse;width:100%;margin:16px 0}th,td{border:1px solid #ddd;padding:5px 8px;text-align:left;vertical-align:top;word-break:break-word}")
+                    .append("th{background:#f3f3f3}tr.High td{background:#ffd9d9}tr.Medium td{background:#ffe8cc}tr.Low td{background:#fff6c8}tr.Pass td{background:#ddf5e2}")
+                    .append(".pill{display:inline-block;padding:2px 10px;border-radius:10px;margin-right:6px;background:#eee}")
+                    .append("pre{background:#f7f7f7;border:1px solid #e3e3e3;padding:8px;overflow:auto;max-height:420px;white-space:pre-wrap}details{margin:8px 0}</style></head><body>");
+            sb.append("<h1>").append(esc(title)).append(" report</h1><small>Generated ").append(esc(when)).append(" · ").append(rows.size()).append(" rows</small><p>");
+            for (Map.Entry<String, Integer> e : counts(rows).entrySet())
+                sb.append("<span class=\"pill\">").append(esc(e.getKey())).append(": ").append(e.getValue()).append("</span>");
+            sb.append("</p><table><tr><th>Level</th>");
+            for (String c : cols) sb.append("<th>").append(esc(c)).append("</th>");
+            sb.append("</tr>");
+            for (Row r : rows) {
+                String l = level(r.color);
+                sb.append("<tr class=\"").append(l).append("\"><td>").append(l).append("</td>");
+                for (Object v : r.values) sb.append("<td>").append(esc(v)).append("</td>");
+                sb.append("</tr>");
+            }
+            sb.append("</table>");
+            int n = 0;
+            for (Row r : rows) {
+                if (!evidence(r)) continue;
+                if (n++ == 0) sb.append("<h2>Evidence</h2>");
+                if (n > MAX_EVIDENCE_ROWS) { sb.append("<p>… evidence for further rows omitted.</p>"); break; }
+                sb.append("<h3>").append(esc(level(r.color))).append(" · ").append(esc(r.values.length > 1 ? r.values[1] : "")).append(r.values.length > 2 ? " · " + esc(r.values[2]) : "").append("</h3>");
+                for (Map.Entry<String, HttpRequestResponse> e : r.messages.entrySet()) {
+                    sb.append("<details><summary>").append(esc(e.getKey())).append("</summary><p>Request</p><pre>").append(esc(text(e.getValue(), true)))
+                            .append("</pre><p>Response</p><pre>").append(esc(text(e.getValue(), false))).append("</pre></details>");
+                }
+            }
+            return sb.append("</body></html>").toString();
+        }
+
+        static String mdCell(Object o) {
+            return String.valueOf(o == null ? "" : o).replace("|", "\\|").replace("\r", " ").replace("\n", " ");
+        }
+
+        public static String markdown(String title, String[] cols, List<Row> rows) {
+            StringBuilder sb = new StringBuilder("# ").append(title).append(" report\n\nGenerated ")
+                    .append(java.time.ZonedDateTime.now().format(java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)).append(" · ").append(rows.size()).append(" rows\n\n");
+            for (Map.Entry<String, Integer> e : counts(rows).entrySet()) sb.append("- **").append(e.getKey()).append("**: ").append(e.getValue()).append('\n');
+            sb.append("\n| Level |");
+            for (String c : cols) sb.append(' ').append(mdCell(c)).append(" |");
+            sb.append("\n|---|");
+            for (int i = 0; i < cols.length; i++) sb.append("---|");
+            sb.append('\n');
+            for (Row r : rows) {
+                sb.append("| ").append(level(r.color)).append(" |");
+                for (Object v : r.values) sb.append(' ').append(mdCell(v)).append(" |");
+                sb.append('\n');
+            }
+            int n = 0;
+            for (Row r : rows) {
+                if (!evidence(r)) continue;
+                if (n++ == 0) sb.append("\n## Evidence\n");
+                if (n > MAX_EVIDENCE_ROWS) { sb.append("\n… evidence for further rows omitted.\n"); break; }
+                sb.append("\n### ").append(level(r.color)).append(" · ").append(mdCell(r.values.length > 1 ? r.values[1] : "")).append(r.values.length > 2 ? " · " + mdCell(r.values[2]) : "").append('\n');
+                for (Map.Entry<String, HttpRequestResponse> e : r.messages.entrySet()) {
+                    sb.append("\n**").append(mdCell(e.getKey())).append("**\n\n````http\n").append(text(e.getValue(), true)).append("\n````\n\n````http\n")
+                            .append(text(e.getValue(), false)).append("\n````\n");
+                }
+            }
+            return sb.toString();
+        }
     }
 
     public void add(Object[] values, Color color, String label, HttpRequestResponse rr) {
@@ -166,6 +440,7 @@ public class ResultsTable extends JPanel {
             model.fireTableDataChanged();
             count.setText("0 rows");
             viewer.removeAll();
+            dirty();
         });
     }
 
@@ -260,6 +535,7 @@ public class ResultsTable extends JPanel {
             model.rows.removeAll(selectedRows());
             model.fireTableDataChanged();
             count.setText(model.rows.size() + " rows");
+            dirty();
         });
         m.add(rep);
         m.add(org);

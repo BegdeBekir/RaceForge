@@ -149,10 +149,13 @@ public class RaceForgeExtension implements BurpExtension {
                         long ms = rr == null ? -1 : rr.timingData().map(t -> t.timeBetweenRequestSentAndEndOfResponse().toMillis()).orElse(-1L);
                         results.add(new RaceStats.Result(i + 1, Net.status(rr), Net.length(rr), ms, Net.body(rr)));
                     }
-                    String major = RaceStats.majority(results);
+                    // Copies of the same request are compared with each other only: different endpoints answer differently.
+                    List<String> majors = new ArrayList<>();
+                    for (List<RaceStats.Result> g : RaceStats.perRequest(results, copies)) majors.add(RaceStats.majority(g));
                     for (int i = 0; i < results.size(); i++) {
                         RaceStats.Result r = results.get(i);
                         String sig = RaceStats.signature(r);
+                        String major = majors.get(Math.min(i / copies, majors.size() - 1));
                         table.add(new Object[]{++idx, labels.get(i), r.status(), r.length(), r.millis(), sig},
                                 sig.equals(major) ? null : ResultsTable.RED, "Request " + idx, out.get(i));
                     }
@@ -169,13 +172,13 @@ public class RaceForgeExtension implements BurpExtension {
                         table.add(new Object[]{++idx, prefix + "follow-up (sent after the race)", fr.status(), fr.length(), fr.millis(), RaceStats.signature(fr)},
                                 followNote != null && followNote.contains("race condition") ? ResultsTable.ORANGE : null, "Follow-up", frr);
                     }
-                    boolean anomaly = RaceStats.anomalous(results);
+                    boolean anomaly = RaceStats.anomalous(results, copies);
                     boolean raceByFollowUp = followNote != null && followNote.contains("race condition");
                     boolean hit = anomaly || raceByFollowUp;
                     String where = maxRounds > 1 ? (hit ? " (in round " + round + " of " + maxRounds + ")" : " (" + round + " round(s))") : "";
                     String verdict = anomaly ? "<font color='red'><b>Different responses — possible race window!" + where + "</b></font> "
                             : raceByFollowUp ? "<font color='red'><b>Race condition likely!" + where + "</b></font> " : "All responses identical" + where + ". ";
-                    String text = verdict + Text.html(RaceStats.summary(results)) + " &nbsp; | spread " + RaceStats.spread(results) + " ms"
+                    String text = verdict + Text.html(RaceStats.summary(results, copies)) + " &nbsp; | spread " + RaceStats.spread(results) + " ms"
                             + (followNote == null ? "" : "<br>" + Text.html(followNote));
                     Ui.later(() -> summary.setText("<html>" + text + "</html>"));
                     if (hit || Thread.currentThread().isInterrupted()) break;

@@ -42,6 +42,35 @@ public final class RaceStats {
         return g.size() > 1;
     }
 
+    /**
+     * Splits a race of several different requests (each sent {@code copies} times, in order) into one list per request.
+     * Different endpoints naturally answer differently, so responses are only compared with copies of the same request.
+     */
+    public static List<List<Result>> perRequest(List<Result> results, int copies) {
+        List<List<Result>> out = new ArrayList<>();
+        for (int i = 0; i < results.size(); i++) {
+            int r = copies <= 0 ? 0 : i / copies;
+            while (out.size() <= r) out.add(new ArrayList<>());
+            out.get(r).add(results.get(i));
+        }
+        return out;
+    }
+
+    /** True when any single request got more than one response shape back. */
+    public static boolean anomalous(List<Result> results, int copies) {
+        for (List<Result> g : perRequest(results, copies)) if (anomalous(g)) return true;
+        return false;
+    }
+
+    /** "req 1: 200 / … ×1, 409 / … ×19  |  req 2: …" (plain summary for a single request). */
+    public static String summary(List<Result> results, int copies) {
+        List<List<Result>> groups = perRequest(results, copies);
+        if (groups.size() <= 1) return summary(results);
+        List<String> parts = new ArrayList<>();
+        for (int r = 0; r < groups.size(); r++) parts.add("req " + (r + 1) + ": " + summary(groups.get(r)));
+        return String.join("  |  ", parts);
+    }
+
     /** Signature of the most common group. */
     public static String majority(List<Result> results) {
         String best = null;

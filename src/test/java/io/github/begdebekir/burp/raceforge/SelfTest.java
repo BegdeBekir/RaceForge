@@ -37,6 +37,16 @@ public class SelfTest {
         for (int i = 1; i <= 5; i++) allBad.add(new RaceStats.Result(i, 409, 30, 100, "{\"error\":\"used\"}"));
         String fb = RaceStats.followUpVerdict(allBad, new RaceStats.Result(6, 200, 11, 100, "{\"ok\":true}"));
         T.check("rejected race + accepted follow-up is not a race claim", fb == null || !fb.contains("race condition"));
+        // Two different endpoints raced together: each answers consistently, so no anomaly.
+        java.util.List<RaceStats.Result> multi = new java.util.ArrayList<>();
+        for (int i = 1; i <= 3; i++) multi.add(new RaceStats.Result(i, 200, 10, 100, "cart updated"));
+        for (int i = 4; i <= 6; i++) multi.add(new RaceStats.Result(i, 302, 0, 100, ""));
+        T.check("different endpoints alone are not a race", !RaceStats.anomalous(multi, 3));
+        T.check("but the old global comparison would have flagged it", RaceStats.anomalous(multi));
+        T.eq("split into two requests", 2, RaceStats.perRequest(multi, 3).size());
+        multi.set(5, new RaceStats.Result(6, 200, 10, 100, "paid"));
+        T.check("a copy of one request answering differently is a race", RaceStats.anomalous(multi, 3));
+        T.check("per-request summary names the requests", RaceStats.summary(multi, 3).startsWith("req 1: ") && RaceStats.summary(multi, 3).contains("|  req 2: "));
         T.done();
     }
 }

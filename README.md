@@ -31,6 +31,8 @@ the double withdrawal, the bypassed rate-limit) jumps out immediately.
   rejected (`200 × 20` then `409`), the action was performed 20 times — RaceForge reports **Race condition likely!** even though all race responses look identical.
 - Timings per request; results table with Send to Repeater.
 - **Repeat rounds** (new in 1.2): races are probabilistic — set *Rounds* (1–50) and RaceForge repeats the race until responses differ, labelling every row with its round.
+- **Several endpoints in one race** (new in 1.3): queue different requests (e.g. *apply coupon* + *checkout*) and they are released together. Each response is only compared with copies of its own request, so different endpoints no longer look like a race; the summary is shown per request.
+- **Reports** (new in 1.3): *Export report…* writes an HTML or Markdown report of a race with the evidence of every deviating response.
 
 ## How it works
 
@@ -81,7 +83,7 @@ Every issue includes a full description, remediation advice and highlighted requ
 | Automatic (Proxy-driven) analysis | ✅ | ✅ |
 | Scanner checks & issues in the Dashboard / Target tab | ✅ | — |
 
-Community users get every result in the extension's own table — use *Export CSV* to keep them.
+Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
 
 ## Building from source
 
