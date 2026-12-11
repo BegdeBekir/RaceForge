@@ -2,7 +2,7 @@
 
 # RaceForge
 
-**Race-condition tester: single-packet HTTP/2 attacks, last-byte sync and response clustering.**
+**Finds race-condition candidates in your traffic and confirms a race by reading the application state back, including attempt-limit (lockout / OTP) races.**
 
 [![build](https://github.com/BegdeBekir/RaceForge/actions/workflows/build.yml/badge.svg)](https://github.com/BegdeBekir/RaceForge/actions/workflows/build.yml)
 [![release](https://img.shields.io/github/v/release/BegdeBekir/RaceForge?label=release&color=orange)](https://github.com/BegdeBekir/RaceForge/releases/latest)
@@ -16,38 +16,49 @@
 
 ---
 
-RaceForge sends many copies of one or more requests **at the same instant** — using Burp's **single-packet attack**
-over HTTP/2 or last-byte synchronisation over HTTP/1 — and groups the responses so that the odd one out (the second coupon redemption,
-the double withdrawal, the bypassed rate-limit) jumps out immediately.
+RaceForge finds and confirms **race conditions** in limit-bound actions — coupon and gift-card redemption, votes and
+likes, transfers and withdrawals, invites, OTP / 2FA verification and login attempts. It does three things that a
+hand-built parallel request does not:
+
+1. It **discovers** race candidates passively while you browse: state-changing, limit-bound requests are listed with the
+   reasons (keywords, a readable counter or balance in the response). Discovery sends nothing.
+2. It **confirms** a race by **reading the state back**: it reads a counter / balance twice before the burst (to prove it is
+   stable), fires the request N times in one burst, reads it again and compares the effect with what one application is
+   allowed to do. Similar-looking responses cannot fool it, and it says **UNVERIFIABLE** instead of guessing.
+3. It tests **attempt-limit races**: more wrong attempts than the lockout allows are sent in one burst, and RaceForge counts
+   how many the server actually evaluated before the lockout took hold.
 
 ## Features
 
-- Multiple **request editor tabs** — race different endpoints against each other (multi-endpoint races).
-- **Modes**: Burp parallel (`AUTO`, `HTTP_2` single-packet, `HTTP_1` last-byte sync) or a **thread barrier** fallback.
-- Placeholders: `%i%` (copy number) and `%rand%` (random string) — e.g. unique idempotency keys.
-- **Response clustering** by status + normalised body hash (numbers ignored) — the summary shows groups like `200 × 1, 409 × 19`.
-- **Anomaly detection**: more than one success, mixed status codes, timing spread.
-- **Follow-up control request** (on by default): one more copy is sent *after* the race. If every parallel copy succeeded but the follow-up is
-  rejected (`200 × 20` then `409`), the action was performed 20 times — RaceForge reports **Race condition likely!** even though all race responses look identical.
-- Timings per request; results table with Send to Repeater.
-- **Repeat rounds** (new in 1.2): races are probabilistic — set *Rounds* (1–50) and RaceForge repeats the race until responses differ, labelling every row with its round.
-- **Several endpoints in one race** (new in 1.3): queue different requests (e.g. *apply coupon* + *checkout*) and they are released together. Each response is only compared with copies of its own request, so different endpoints no longer look like a race; the summary is shown per request.
-- **Reports** (new in 1.3): *Export report…* writes an HTML or Markdown report of a race with the evidence of every deviating response.
-- **Setup request** (new in 1.4): tick *Tab 1 is a setup request* and the first tab (e.g. *reset coupon*, *restore balance*, *log in*) is sent alone before every round, so each round starts from the same state.
-- **Reproducibility** (new in 1.4): *Measure reproducibility* runs every round instead of stopping at the first anomaly and reports **race won in X of N rounds (P %)** — the number a triager asks for. Race results are saved in the Burp project file.
+- **Candidate discovery** (passive, Proxy traffic and an on-demand Proxy history scan): coupon / voucher, vote / like, transfer / withdrawal, invite / claim, OTP / 2FA and login requests, scored by path and parameter keywords and by a readable counter in the response; listed with reasons and the suggested test. No request is sent.
+- **State-verified race**: the state is read twice before the burst (unreadable or unstable state → **UNVERIFIABLE**, and the burst is not sent), the request is sent N times in one burst, the state is read again. **RACE CONFIRMED** when the action took effect more times than allowed, **NO RACE** otherwise.
+- **Read-back as in WriteProof**: a URL, a path (sent as GET with the tested request's cookies) or a full raw request; right-click any request → *use this as the read-back*. The value is a JSON path, a field name or a regex; left blank, RaceForge picks the counter-like field (balance, uses, count, remaining…) automatically.
+- **Effect per application**: taken from the request's `amount` / `qty` parameter or set by you, so balances and points are judged correctly; a large change with an unknown unit is reported as UNVERIFIABLE, not as a race.
+- **Attempt-limit race**: L + k deliberately wrong values (yours, cycled) in the OTP / code / PIN / password parameter in one burst, plus one follow-up attempt alone to capture the lockout answer; **LIMIT BYPASSED BY RACE** when more than L attempts were evaluated, **LIMIT ENFORCED** otherwise. An optional server-side attempt counter is read before and after as supporting evidence.
+- **Single-packet bursts** through Burp (HTTP/2 single-packet attack, HTTP/1.1 last-byte sync) or a thread barrier; burst size capped at 30.
+- Results table with full evidence (read-backs before / after, every burst request, the follow-up), Burp scanner issues for confirmed races, HTML / Markdown report export, results and candidates saved in the project.
 
 ## Compared with similar extensions
 
-Turbo Intruder and Burp's own "send group in parallel" send requests at the same time; neither tells you whether a race happened. RaceForge does the analysis:
+Turbo Intruder, Repeater's "send group in parallel" and race-condition scanners **send** a race that you build by hand and leave you to judge the responses. RaceForge 2 is built around what they do not do:
 
-- **Response clustering** and anomaly detection, per request when several endpoints race together.
-- **Follow-up control request** that detects single-use actions that succeeded several times even when every response looks identical.
-- **Repeat rounds**, a **setup request** before every round and a **reproducibility rate** (race won in X of N rounds), `%i%` / `%rand%` placeholders and reports.
+- It **finds the candidates** for you: limit-bound, state-changing requests in your traffic, with the reasons, without sending anything.
+- It **confirms a race by reading the state back** (counter / balance before and after the burst, with a stability check), not by diffing responses, so identical-looking responses do not hide a race and different-looking ones do not invent one; it reports **UNVERIFIABLE** when the state cannot prove it.
+- It has a dedicated **attempt-limit race** for lockouts, OTP / 2FA, PIN and login limits: it counts how many attempts were evaluated before the lockout and reports **LIMIT BYPASSED BY RACE**.
 
 ## How it works
 
-All copies are prepared first, then released together. Responses are clustered by a *signature* (status + hash of the body
-with digits normalised) and the clusters are compared: a race usually shows as **several successes** where only one should exist.
+1. While you browse, RaceForge scores every Proxy request and lists the limit-bound, state-changing ones in **Candidates**.
+2. **State-verified race**: read state S0 twice → burst of N copies → read S1. Applications = |S1 − S0| ÷ (change per application).
+3. **Attempt-limit race**: burst of L + k wrong attempts → one follow-up attempt alone → count the attempts that were evaluated (not answered with the lockout).
+
+| Verdict | Meaning |
+|---|---|
+| **RACE CONFIRMED** | The state shows the action was applied more times than allowed (e.g. a single-use coupon used 10 times). |
+| **LIMIT BYPASSED BY RACE** | More attempts were evaluated than the lockout limit allows. |
+| **NO RACE** | The state changed exactly as one (allowed) application would. |
+| **LIMIT ENFORCED** | No more than the limit was evaluated; the rest got the lockout answer. |
+| **UNVERIFIABLE** | The state was not readable, was unstable, did not change at all, or no lockout was observed — RaceForge does not guess. |
 
 ## Installation
 
@@ -65,32 +76,37 @@ with digits normalised) and the clusters are compared: a race usually shows as *
 
 ## Usage
 
-1. Right-click a request → **Send to RaceForge** (select several to add multiple tabs).
-2. Set *Copies of each request* (e.g. 20) and the *Mode*.
-3. Press **Race!**. Read the summary line and look for the minority group.
+1. Browse the application through Burp. Open **RaceForge → Candidates** to see the limit-bound requests it found (or press **Scan Proxy history**).
+2. Find the request that **shows the state** (a cart, a wallet, a profile with a counter), right-click it → **RaceForge: use this as the read-back**. Optionally enter a **State expression** (`$.cart.discountUses`, `balance`, or `regex:Uses: (\d+)`); blank = automatic.
+3. Make sure the action is **fresh** (an unused coupon, a test account with a balance), then right-click the action → **RaceForge: state-verified race**.
+4. For OTP / PIN / login: set the **Attempt limit** and some **wrong test values** for a lab / test account, then right-click the attempt request → **RaceForge: attempt-limit race**.
+5. Red rows are confirmed races; open the evidence tabs to see the state before and after and every burst request.
 
 ## Settings
 
-| Setting | Description |
-|---|---|
-| Copies of each request | 2–500 |
-| Mode | Burp parallel (AUTO / HTTP_2 / HTTP_1) or thread barrier |
-| Send a follow-up control request after the race | Sends one sequential copy after the race to prove the action was limited (default on) |
-| Rounds | Repeat the race up to 50 times |
-| Tab 1 is a setup request | Send the first tab alone before every round |
-| Measure reproducibility | Run all rounds and report the success rate |
+- **Read-back request** — URL, path or full raw request that shows the state; **State expression** — JSON path, field name or `regex:`; blank = automatic.
+- **Change per application** — how much one application changes the state (blank = the request's amount / qty parameter, else 1); **Allowed applications** — normally 1.
+- **Burst size** (default 10, max 30), **Burst engine** (Burp parallel / single packet, forced HTTP/2, forced HTTP/1.1, thread barrier), **Settle (ms)** before the read-back.
+- **Attempt limit**, **Attempt parameter** (blank = detect otp / code / pin / password), **Wrong test values** (one per line, cycled).
+- **Discover race candidates in Proxy traffic** (passive, on by default), **In-scope targets only** (on by default), **Report confirmed races as Burp issues**.
+
+Tests run only on an explicit right-click action. Scanner issues need Burp Suite Professional; everything else works in Community.
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
 ## Reported issues
 
-RaceForge is an interactive tool; results are shown in its tab (no scanner issues).
+- Race condition: limit overrun confirmed by state read-back (High) — a single-use or limited action applied more times than allowed, proven by the state before and after the burst.
+- Race condition: attempt limit bypassed (High) — more OTP / PIN / password attempts evaluated than the lockout allows.
+
+Every issue includes a full description, remediation advice and highlighted request/response evidence.
 
 ## Burp Professional vs Community
 
 | Capability | Professional | Community |
 |---|:---:|:---:|
 | RaceForge tab and context-menu actions | ✅ | ✅ |
+| Issues in the Dashboard / Target tab | ✅ | — |
 
 Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
 
@@ -147,21 +163,21 @@ build.sh / build.ps1                         one-command build without Maven
 
 | Extension | What it does |
 |---|---|
-| [AuthGuard](https://github.com/BegdeBekir/AuthGuard) | Autorize-style IDOR / broken access control detection |
-| [JWT-Forge](https://github.com/BegdeBekir/JWT-Forge) | JWT editor, cracker and automatic JWT attack scanner |
-| [OAuth-Auditor](https://github.com/BegdeBekir/OAuth-Auditor) | OAuth 2.0 / OIDC misconfiguration and redirect_uri bypass tester |
-| [ForbiddenBreaker](https://github.com/BegdeBekir/ForbiddenBreaker) | 401 / 403 access-restriction bypass tester |
-| [ReflectScope](https://github.com/BegdeBekir/ReflectScope) | Context-aware reflected input & XSS surface mapper |
+| [WriteProof](https://github.com/BegdeBekir/WriteProof) | Verify broken access control on writes (POST/PUT/PATCH/DELETE) by reading the resource back |
+| [SessionLifecycle](https://github.com/BegdeBekir/SessionLifecycle) | Verify sessions/tokens die on logout, password change, expiry, fixation and refresh reuse |
+| [ScopeMatrix](https://github.com/BegdeBekir/ScopeMatrix) | Test if an API enforces OAuth token scope, audience, client and expiry (token × endpoint) |
+| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map the content behind a 401/403 and find children where access control is not enforced |
+| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Map where an input resurfaces across the app: stored XSS and CSV injection sinks |
 | [TemplateTrap](https://github.com/BegdeBekir/TemplateTrap) | SSTI detection and template-engine fingerprinting |
-| [SSRF-Hunter](https://github.com/BegdeBekir/SSRF-Hunter) | Out-of-band SSRF & open-redirect detection with Collaborator |
-| [ParamPhantom](https://github.com/BegdeBekir/ParamPhantom) | Hidden parameter discovery & mass assignment |
-| [HeaderHavoc](https://github.com/BegdeBekir/HeaderHavoc) | CORS misconfiguration & Host header injection scanner |
-| [CachePoison-Probe](https://github.com/BegdeBekir/CachePoison-Probe) | Web cache poisoning & web cache deception |
-| **RaceForge** (this one) | Race condition / TOCTOU tester (single-packet attack) |
-| [GraphQL-Auditor](https://github.com/BegdeBekir/GraphQL-Auditor) | GraphQL security testing & schema explorer |
-| [SecretSweep](https://github.com/BegdeBekir/SecretSweep) | Secrets, API keys & endpoint discovery in responses |
+| [SSRF-Pivot](https://github.com/BegdeBekir/SSRF-Pivot) | Map what a confirmed SSRF can reach and test whether its URL filter is consistent |
+| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Find over-exposed and mass-assignable JSON object properties (OWASP API3:2023) |
+| [ResetPoison](https://github.com/BegdeBekir/ResetPoison) | Prove password-reset link poisoning with Burp Collaborator, one host input at a time |
+| [CacheKey-Mapper](https://github.com/BegdeBekir/CacheKey-Mapper) | Map what a web cache keys on: params, query, path case, slash, Host port, headers, TTL |
+| **RaceForge** (this one) | Find race candidates, confirm races by state read-back, test attempt-limit bypass races |
+| [GraphQL-AccessMatrix](https://github.com/BegdeBekir/GraphQL-AccessMatrix) | Role-based access-control matrix for GraphQL operations, fields and Relay objects |
+| [ChunkHunter](https://github.com/BegdeBekir/ChunkHunter) | Find and read the SPA JavaScript chunks your browser never loaded (webpack, Vite, Next.js) |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
-| [UploadBreaker](https://github.com/BegdeBekir/UploadBreaker) | File upload restriction bypass & RCE confirmation |
+| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit stored uploads: access control, predictable names, headers, EXIF, signed URLs |
 
 ## Legal disclaimer
 
