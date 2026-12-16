@@ -16,6 +16,9 @@ public final class SelfTest {
         stateVerdicts();
         limitVerdicts();
         helpers();
+        validation();
+        boundedKeys();
+        naming();
         T.done();
     }
 
@@ -164,5 +167,64 @@ public final class SelfTest {
         T.eq("relative path gets a slash", "/cart", StateProbe.pathFromUrl("cart"));
         T.eq("raw request normalised to CRLF", "GET /cart HTTP/1.1\r\nHost: x\r\n\r\n", StateProbe.normaliseRaw("GET /cart HTTP/1.1\nHost: x\n"));
         T.check("JSON path parse", StateProbe.parsePath("$.a[2]['b c']").equals(List.of("a", 2, "b c")));
+    }
+
+    static void validation() {
+        T.check("blank read-back is valid (derived)", Validation.readBack("") == null);
+        T.check("path read-back is valid", Validation.readBack("/cart") == null);
+        T.check("http URL read-back is valid", Validation.readBack("http://127.0.0.1:18122/cart") == null);
+        T.check("https URL without path is valid", Validation.readBack("https://shop.example") == null);
+        T.check("raw read-back request is valid", Validation.readBack("GET /cart HTTP/1.1\nHost: x\n") == null);
+        T.check("ftp URL is rejected", Validation.readBack("ftp://x/cart") != null);
+        T.check("URL with a bad port is rejected", Validation.readBack("http://x:99999/cart").contains("port"));
+        T.check("URL without host is rejected", Validation.readBack("http:///cart") != null);
+        T.check("raw request without HTTP version is rejected", Validation.readBack("GET /cart\nHost: x").contains("HTTP/1.1"));
+        T.check("several lines that are not a request are rejected", Validation.readBack("/cart\n/wallet") != null);
+        T.check("path with a space is rejected", Validation.readBack("/my cart") != null);
+
+        T.check("blank expression is valid (automatic)", Validation.expression("") == null);
+        T.check("JSON path is valid", Validation.expression("$.cart.discountUses") == null);
+        T.check("field name is valid", Validation.expression("balance") == null);
+        T.check("regex: expression is valid", Validation.expression("regex:Uses: (\\d+)") == null);
+        T.check("broken regex: is rejected", Validation.expression("regex:(").contains("invalid regex"));
+        T.check("empty regex: is rejected", Validation.expression("regex:") != null);
+        T.check("broken JSON path is rejected", Validation.expression("$.a[").contains("JSON path"));
+        T.check("broken bare regex is rejected", Validation.expression("Uses: (\\d+").contains("invalid regex"));
+
+        T.check("blank unit is valid", Validation.unit("") == null);
+        T.check("decimal unit with comma is valid", Validation.unit("2,5") == null);
+        T.check("text unit is rejected", Validation.unit("abc") != null);
+        T.check("zero unit is rejected", Validation.unit("0") != null);
+        T.check("parameter with a space is rejected", Validation.attemptParam("my code") != null);
+        T.check("parameter name is valid", Validation.attemptParam("otp") == null);
+        T.check("empty wrong values are reported", Validation.wrongValues("# none\n\n") != null);
+        T.check("wrong values are valid", Validation.wrongValues("000000") == null);
+
+        java.util.Map<String, String> all = Validation.all("ftp://x", "regex:(", "abc", "a b", "");
+        T.eq("every bad setting is listed", 5, all.size());
+        T.check("problem text names the setting", Validation.text(all).startsWith("Read-back: "));
+        T.check("state-race problems ignore the attempt settings", Validation.forStateRace("/cart", "", "").isEmpty());
+        T.eq("state-race problems list read-back, expression and unit", 3, Validation.forStateRace("ftp://x", "$.[", "x").size());
+    }
+
+    static void boundedKeys() {
+        BoundedKeys k = new BoundedKeys(2);
+        T.eq("first key added", BoundedKeys.Result.ADDED, k.add("a"));
+        T.eq("same key is a duplicate", BoundedKeys.Result.DUPLICATE, k.add("a"));
+        T.eq("second key added", BoundedKeys.Result.ADDED, k.add("b"));
+        T.eq("third key refused at the cap", BoundedKeys.Result.FULL, k.add("c"));
+        T.check("cap reached", k.full() && k.size() == 2 && k.refused() == 1);
+        T.eq("known key still a duplicate when full", BoundedKeys.Result.DUPLICATE, k.add("b"));
+        k.clear();
+        T.check("cleared", k.size() == 0 && !k.contains("a") && k.refused() == 0);
+        T.check("candidate cap is bounded", RaceForgeExtension.MAX_CANDIDATES > 0 && RaceForgeExtension.MAX_CANDIDATES <= 10_000);
+        T.check("discovery queue is bounded", RaceForgeExtension.DISCOVERY_QUEUE > 0 && RaceForgeExtension.DISCOVERY_QUEUE <= 1_000);
+    }
+
+    static void naming() {
+        T.eq("descriptive extension name", "RaceForge \u2013 Race Condition Finder & Verifier", RaceForgeExtension.NAME);
+        T.eq("short tab name", "RaceForge", RaceForgeExtension.TAB);
+        T.check("GET is never queued for discovery", !RaceForgeExtension.mayBeCandidate("GET") && !RaceForgeExtension.mayBeCandidate("options"));
+        T.check("POST and PATCH are queued for discovery", RaceForgeExtension.mayBeCandidate("POST") && RaceForgeExtension.mayBeCandidate("patch"));
     }
 }
